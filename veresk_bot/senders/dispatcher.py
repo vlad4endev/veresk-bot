@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from config import MAILING_BATCH_SIZE, MAILING_DISCOUNT_TEXT, MAILING_SEND_INTERVAL
@@ -32,11 +32,20 @@ from mailing_db import (
     mark_recipient_status,
     pick_auto_mail_promo,
     pick_ready_account,
+    set_customer_tg_absent_by_phone,
+    set_customer_tg_by_phone,
 )
 from senders.matching import normalize_channel, resolve_max_user_id_sync
 from senders.max_bot import MaxBotSender
 from senders.max_userbot import MaxUserbotSender
-from senders.telegram_userbot import NOT_FOUND_STATUS, TelegramUserbotSender
+from senders.base import SendResult
+from senders.telegram_userbot import (
+    IMPORT_LIMIT_ERROR,
+    NOT_FOUND_STATUS,
+    USER_NOT_FOUND_ERROR,
+    TelegramUserbotSender,
+    _normalize_phone,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +110,115 @@ async def _get_max_userbot_sender(account: dict) -> MaxUserbotSender | None:
     return sender
 
 
+_TG_ABSENT_TTL = timedelta(days=14)
+_TG_MAX_ACCOUNT_TRIES = 3
+
+
+def tg_known_absent(row: dict[str, Any]) -> bool:
+    """Номера нет в Telegram: проверяли недавно и id так и не нашли."""
+    if row.get("tg_user_id") or row.get("tg_status") != "none":
+        return False
+    try:
+        checked = datetime.fromisoformat(str(row.get("tg_checked_at") or ""))
+    except ValueError:
+        return False
+    return datetime.now() - checked < _TG_ABSENT_TTL
+
+
+async def prefetch_telegram_ids(rows: list[dict[str, Any]]) -> None:
+    """Одним пакетом проверить в Telegram всех получателей без известного id.
+
+    Находим id (кладём в row и в карточку клиента) или помечаем «нет в
+    Telegram», чтобы дальше не тратить квоту ImportContacts на каждого.
+    """
+    todo: dict[str, str] = {}
+    for row in rows:
+        phone = row.get("customer_phone") or ""
+        if (
+            row.get("tg_user_id")
+            or not phone
+            or tg_known_absent(row)
+            or normalize_channel(row.get("channel") or "tg") != "tg"
+        ):
+            continue
+        todo.setdefault(_normalize_phone(phone), row.get("customer_name") or "")
+    if not todo:
+        return
+    account = await pick_ready_account("tg_userbot")
+    sender = await _get_tg_sender(account) if account else None
+    if not sender:
+        return
+    found, _limited = await sender.resolve_phones(list(todo.items()))
+    for phone_norm, tg_id in found.items():
+        if tg_id is not None:
+            await set_customer_tg_by_phone(phone_norm, tg_id)
+        else:
+            await set_customer_tg_absent_by_phone(phone_norm)
+    for row in rows:
+        phone = row.get("customer_phone") or ""
+        if row.get("tg_user_id") or not phone:
+            continue
+        hit = found.get(_normalize_phone(phone))
+        if hit is not None:
+            row["tg_user_id"] = hit
+        elif _normalize_phone(phone) in found:
+            row["tg_status"] = "none"
+            row["tg_checked_at"] = datetime.now().isoformat(timespec="seconds")
+
+
+async def _send_tg_with_account_retries(
+    *,
+    phone: str,
+    name: str,
+    body: str,
+    tg_user_id: int | None,
+    media: str | None,
+) -> SendResult:
+    """Отправка с первого готового аккаунта; при промахе поиска — с других.
+
+    Разные аккаунты имеют свой кэш контактов и свою квоту импорта, поэтому
+    промах одного не значит, что получателя нет в Telegram.
+    """
+    tried: set[int] = set()
+    result = SendResult(ok=False, status="deferred", error="Нет готовых Telegram-аккаунтов")
+    for _ in range(_TG_MAX_ACCOUNT_TRIES):
+        account = await pick_ready_account("tg_userbot", exclude_ids=tried)
+        if not account:
+            break
+        tried.add(int(account["id"]))
+        sender = await _get_tg_sender(account)
+        if not sender:
+            result = SendResult(
+                ok=False, status="deferred", error="Нет session_file у аккаунта"
+            )
+            continue
+        result = await sender.send(
+            phone=phone,
+            name=name,
+            text=body,
+            tg_user_id=tg_user_id,
+            media_path=media,
+        )
+        if result.ok:
+            await bump_account_sent(int(account["id"]))
+            logger.info(
+                "TG рассылка: %s → ok (аккаунт %s)",
+                name or phone,
+                account.get("label") or account["id"],
+            )
+            return result
+        if result.status != NOT_FOUND_STATUS:
+            return result
+    if (
+        result.status == NOT_FOUND_STATUS
+        and result.error != IMPORT_LIMIT_ERROR
+        and phone
+        and tg_user_id is None
+    ):
+        await set_customer_tg_absent_by_phone(phone)
+    return result
+
+
 async def _send_via_channel(
     channel: str,
     *,
@@ -114,6 +232,7 @@ async def _send_via_channel(
     media_mime: str | None = None,
     segment: str | None = None,
     allow_fallback: bool = True,
+    tg_absent: bool = False,
 ) -> tuple[bool, str, str | None]:
     """Возвращает (ok, status, error). status: sent | failed | deferred.
 
@@ -129,26 +248,17 @@ async def _send_via_channel(
     media = (media_path or "").strip() or None
 
     if ch == "tg":
-        account = await pick_ready_account("tg_userbot")
-        if not account:
-            return False, "deferred", "Нет готовых Telegram-аккаунтов"
-        sender = await _get_tg_sender(account)
-        if not sender:
-            return False, "deferred", "Нет session_file у аккаунта"
-        result = await sender.send(
-            phone=phone,
-            name=name,
-            text=body,
-            tg_user_id=tg_user_id,
-            media_path=media,
-        )
-        if result.ok:
-            await bump_account_sent(int(account["id"]))
-            logger.info(
-                "TG рассылка: %s → %s (аккаунт %s)",
-                name or phone,
-                "ok",
-                account.get("label") or account["id"],
+        if tg_absent and tg_user_id is None and (phone or max_user_id is not None):
+            result = SendResult(
+                ok=False, status=NOT_FOUND_STATUS, error=USER_NOT_FOUND_ERROR
+            )
+        else:
+            result = await _send_tg_with_account_retries(
+                phone=phone,
+                name=name,
+                body=body,
+                tg_user_id=tg_user_id,
+                media=media,
             )
         if (
             result.status == NOT_FOUND_STATUS
@@ -238,6 +348,7 @@ def _is_defer(status: str, error: str | None) -> bool:
 async def process_campaign_batch() -> int:
     await activate_due_campaigns()
     pending = await fetch_pending_recipients(limit=MAILING_BATCH_SIZE)
+    await prefetch_telegram_ids(pending)
     processed = 0
     for row in pending:
         phone = row.get("customer_phone") or ""
@@ -280,6 +391,7 @@ async def process_campaign_batch() -> int:
             media_filename=row.get("campaign_media_filename"),
             media_mime=row.get("campaign_media_mime"),
             segment=row.get("campaign_segment"),
+            tg_absent=tg_known_absent(row),
         )
         if not ok and _is_defer(status, error):
             # Дневной лимит / нет аккаунта — не сжигаем очередь, подождём
@@ -301,6 +413,7 @@ async def process_campaign_batch() -> int:
 
 async def process_personal_batch() -> int:
     pending = await fetch_pending_personal(limit=MAILING_BATCH_SIZE)
+    await prefetch_telegram_ids(pending)
     processed = 0
     for row in pending:
         phone = row.get("customer_phone") or ""
@@ -332,6 +445,7 @@ async def process_personal_batch() -> int:
             tg_user_id=tg_uid,
             max_user_id=max_uid,
             segment=row.get("customer_segment"),
+            tg_absent=tg_known_absent(row),
         )
         if not ok and _is_defer(status, error):
             logger.info(
@@ -445,7 +559,10 @@ async def _resolve_auto_greeting_text(
 
 async def _auto_greeting_channel(ev: dict[str, Any]) -> str | None:
     """Выбрать канал для автопоздравления по реальным идентификаторам клиента."""
-    has_tg = bool(ev.get("tg_user_id") or ev.get("customer_phone"))
+    has_tg = bool(
+        ev.get("tg_user_id")
+        or (ev.get("customer_phone") and not tg_known_absent(ev))
+    )
     resolved_max = await asyncio.to_thread(
         resolve_max_user_id_sync,
         max_user_id=ev.get("max_user_id"),

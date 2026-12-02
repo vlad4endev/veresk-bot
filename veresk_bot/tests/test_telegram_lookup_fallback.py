@@ -46,6 +46,7 @@ from senders.telegram_userbot import (  # noqa: E402
     IMPORT_LIMIT_ERROR,
     USER_NOT_FOUND_ERROR,
     _resolve_telegram_user,
+    bulk_resolve_phones,
 )
 
 
@@ -112,6 +113,19 @@ class ResolveUserTests(unittest.TestCase):
 
 
 class FallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.absent = AsyncMock()
+        self.picks = []
+
+        async def pick(kind="tg_userbot", exclude_ids=None):
+            self.picks.append(set(exclude_ids or ()))
+            for acc_id in (1, 2, 3, 4):
+                if acc_id not in (exclude_ids or ()):
+                    return {"id": acc_id}
+            return None
+
+        self._pick = pick
+
     def _send(self, tg_result, max_result):
         sender = SimpleNamespace(send=AsyncMock(return_value=tg_result))
         calls = []
@@ -121,7 +135,8 @@ class FallbackTests(unittest.TestCase):
             return max_result
 
         with patch.object(dispatcher, "get_active_discount_text", AsyncMock(return_value="15%")), \
-             patch.object(dispatcher, "pick_ready_account", AsyncMock(side_effect=[{"id": 1}, {"id": 2}])), \
+             patch.object(dispatcher, "pick_ready_account", self._pick), \
+             patch.object(dispatcher, "set_customer_tg_absent_by_phone", self.absent), \
              patch.object(dispatcher, "_get_tg_sender", AsyncMock(return_value=sender)), \
              patch.object(dispatcher, "bump_account_sent", AsyncMock()), \
              patch.object(dispatcher, "resolve_max_user_id_sync", lambda **kw: None), \
@@ -137,6 +152,9 @@ class FallbackTests(unittest.TestCase):
         )
         self.assertEqual(out, (True, "sent", None))
         self.assertEqual(len(calls), 1)
+        # три TG-аккаунта опробованы, прежде чем идти в MAX
+        self.assertEqual(self.picks[:3], [set(), {1}, {1, 2}])
+        self.absent.assert_awaited_once()
 
     def test_failed_max_keeps_telegram_error_and_not_deferred(self):
         out, _ = self._send(
@@ -152,6 +170,57 @@ class FallbackTests(unittest.TestCase):
         )
         self.assertEqual(out, (False, "failed", "boom"))
         self.assertEqual(calls, [])
+
+
+class BulkAndCacheTests(unittest.TestCase):
+    def test_bulk_maps_found_none_and_limited(self):
+        imported = [SimpleNamespace(client_id=1, user_id=111)]
+        client = AsyncMock(
+            side_effect=lambda _r: SimpleNamespace(imported=imported, retry_contacts=[3])
+        )
+        found, limited = run(
+            bulk_resolve_phones(
+                client,
+                [("+7901", "А"), ("+7902", "Б"), ("+7903", "В")],
+            )
+        )
+        self.assertEqual(found, {"+7901": 111, "+7902": None})
+        self.assertEqual(limited, {"+7903"})
+
+    def test_known_absent_respects_ttl_and_id(self):
+        from datetime import datetime, timedelta
+
+        fresh = datetime.now().isoformat(timespec="seconds")
+        old = (datetime.now() - timedelta(days=30)).isoformat(timespec="seconds")
+        self.assertTrue(dispatcher.tg_known_absent({"tg_status": "none", "tg_checked_at": fresh}))
+        self.assertFalse(dispatcher.tg_known_absent({"tg_status": "none", "tg_checked_at": old}))
+        self.assertFalse(
+            dispatcher.tg_known_absent({"tg_status": "none", "tg_checked_at": fresh, "tg_user_id": 5})
+        )
+
+    def test_prefetch_binds_found_and_marks_absent(self):
+        rows = [
+            {"customer_phone": "8 (901) 000-00-01", "customer_name": "А", "channel": "tg"},
+            {"customer_phone": "+7 902 000 00 02", "customer_name": "Б", "channel": "tg"},
+            {"customer_phone": "+79030000003", "channel": "tg", "tg_user_id": 9},
+        ]
+        sender = SimpleNamespace(
+            resolve_phones=AsyncMock(
+                return_value=({"+79010000001": 42, "+79020000002": None}, set())
+            )
+        )
+        bind, absent = AsyncMock(), AsyncMock()
+        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value={"id": 1})), \
+             patch.object(dispatcher, "_get_tg_sender", AsyncMock(return_value=sender)), \
+             patch.object(dispatcher, "set_customer_tg_by_phone", bind), \
+             patch.object(dispatcher, "set_customer_tg_absent_by_phone", absent):
+            run(dispatcher.prefetch_telegram_ids(rows))
+        sender.resolve_phones.assert_awaited_once()
+        self.assertEqual(len(sender.resolve_phones.await_args.args[0]), 2)
+        bind.assert_awaited_once_with("+79010000001", 42)
+        absent.assert_awaited_once_with("+79020000002")
+        self.assertEqual(rows[0]["tg_user_id"], 42)
+        self.assertEqual(rows[1]["tg_status"], "none")
 
 
 if __name__ == "__main__":

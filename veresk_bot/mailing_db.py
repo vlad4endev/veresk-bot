@@ -290,6 +290,8 @@ async def init_mailing_db() -> None:
                 _ensure_column(db, "admin_sessions", col, typedef)
             _ensure_column(db, "admin_users", "permissions", "TEXT DEFAULT ''")
             _ensure_column(db, "customer_events", "last_auto_sent_on", "TEXT")
+            for col, typedef in (("tg_status", "TEXT"), ("tg_checked_at", "TEXT")):
+                _ensure_column(db, "customers", col, typedef)
             for col, typedef in (
                 ("notified_at", "TEXT"),
                 ("status", "TEXT DEFAULT ''"),
@@ -766,9 +768,36 @@ async def set_customer_tg_by_phone(phone: str, tg_user_id: int) -> None:
             ]
             for cid in ids:
                 db.execute(
-                    "UPDATE customers SET tg_user_id = ? WHERE id = ?",
-                    (tg_user_id, cid),
+                    "UPDATE customers SET tg_user_id = ?, tg_status = 'found',"
+                    " tg_checked_at = ? WHERE id = ?",
+                    (tg_user_id, _now(), cid),
                 )
+            db.commit()
+
+    await _run_db(_set)
+
+
+async def set_customer_tg_absent_by_phone(phone: str) -> None:
+    """Запомнить: по этому номеру в Telegram аккаунта нет (не искать повторно).
+
+    Клиентов, у которых уже есть tg_user_id, не трогаем.
+    """
+    target = _phone_digits(phone)
+    if not target:
+        return
+
+    def _set() -> None:
+        with _connect() as db:
+            rows = db.execute(
+                "SELECT id, phone FROM customers WHERE tg_user_id IS NULL"
+            ).fetchall()
+            for row in rows:
+                if _phone_digits(row["phone"]) == target:
+                    db.execute(
+                        "UPDATE customers SET tg_status = 'none',"
+                        " tg_checked_at = ? WHERE id = ?",
+                        (_now(), row["id"]),
+                    )
             db.commit()
 
     await _run_db(_set)
@@ -951,7 +980,7 @@ async def list_upcoming_events(days: int = 14, limit: int = 50) -> list[dict[str
             rows = db.execute(
                 """
                 SELECT e.*, c.name AS customer_name, c.phone AS customer_phone,
-                       c.tg_user_id, c.max_user_id, c.id AS cust_id,
+                       c.tg_user_id, c.tg_status, c.tg_checked_at, c.max_user_id, c.id AS cust_id,
                        c.segment AS customer_segment
                 FROM customer_events e
                 JOIN customers c ON c.id = e.customer_id
@@ -1106,7 +1135,7 @@ async def get_event(event_id: int) -> dict[str, Any] | None:
             row = db.execute(
                 """
                 SELECT e.*, c.name AS customer_name, c.phone AS customer_phone,
-                       c.tg_user_id, c.max_user_id
+                       c.tg_user_id, c.tg_status, c.tg_checked_at, c.max_user_id
                 FROM customer_events e
                 JOIN customers c ON c.id = e.customer_id
                 WHERE e.id = ?
@@ -1129,7 +1158,7 @@ async def list_auto_events_for_today() -> list[dict[str, Any]]:
             rows = db.execute(
                 """
                 SELECT e.*, c.name AS customer_name, c.phone AS customer_phone,
-                       c.tg_user_id, c.max_user_id, c.id AS cust_id
+                       c.tg_user_id, c.tg_status, c.tg_checked_at, c.max_user_id, c.id AS cust_id
                 FROM customer_events e
                 JOIN customers c ON c.id = e.customer_id
                 WHERE e.auto_send = 1
@@ -1589,7 +1618,7 @@ async def fetch_pending_recipients(limit: int = 20) -> list[dict[str, Any]]:
             rows = db.execute(
                 """
                 SELECT r.*, c.name AS customer_name, c.phone AS customer_phone,
-                       c.tg_user_id, c.max_user_id,
+                       c.tg_user_id, c.tg_status, c.tg_checked_at, c.max_user_id,
                        camp.message AS campaign_message, camp.id AS camp_id,
                        camp.segment AS campaign_segment,
                        camp.media_path AS campaign_media_path,
@@ -1730,7 +1759,7 @@ async def fetch_pending_personal(limit: int = 10) -> list[dict[str, Any]]:
             rows = db.execute(
                 """
                 SELECT p.*, c.name AS customer_name, c.phone AS customer_phone,
-                       c.tg_user_id, c.max_user_id, c.segment AS customer_segment
+                       c.tg_user_id, c.tg_status, c.tg_checked_at, c.max_user_id, c.segment AS customer_segment
                 FROM personal_messages p
                 JOIN customers c ON c.id = p.customer_id
                 WHERE p.status = 'pending'
@@ -1880,7 +1909,10 @@ def account_quota_remaining(acc: dict[str, Any], today: str | None = None) -> in
     return max(0, limit - account_sent_today(acc, today))
 
 
-async def pick_ready_account(kind: str = "tg_userbot") -> dict[str, Any] | None:
+async def pick_ready_account(
+    kind: str = "tg_userbot",
+    exclude_ids: set[int] | None = None,
+) -> dict[str, Any] | None:
     today = datetime.now().date().isoformat()
 
     def _pick() -> dict[str, Any] | None:
@@ -1895,6 +1927,8 @@ async def pick_ready_account(kind: str = "tg_userbot") -> dict[str, Any] | None:
             ).fetchall()
             for row in rows:
                 acc = dict(row)
+                if exclude_ids and int(acc["id"]) in exclude_ids:
+                    continue
                 if acc.get("sent_day") != today:
                     db.execute(
                         "UPDATE send_accounts SET sent_today = 0, sent_day = ? WHERE id = ?",

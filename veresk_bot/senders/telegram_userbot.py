@@ -997,6 +997,53 @@ async def _resolve_telegram_user(
     return None, USER_NOT_FOUND_ERROR
 
 
+BULK_CHUNK = 25
+
+
+async def bulk_resolve_phones(
+    client: Any, contacts: list[tuple[str, str]]
+) -> tuple[dict[str, int | None], set[str]]:
+    """Пакетно проверить номера: {phone_norm: tg_id | None} и номера под лимитом.
+
+    Один ImportContacts на BULK_CHUNK номеров вместо запроса на каждого.
+    Импорт кладёт access_hash в кэш сессии — потом отправка по id работает.
+    None — номера нет в Telegram (или скрыт приватностью). Номера, на
+    которые Telegram ответил retry_contacts, возвращаются во втором наборе
+    как «неизвестно», их нельзя помечать отсутствующими.
+    """
+    from telethon.tl.functions.contacts import ImportContactsRequest
+    from telethon.tl.types import InputPhoneContact
+
+    found: dict[str, int | None] = {}
+    limited: set[str] = set()
+    for start in range(0, len(contacts), BULK_CHUNK):
+        chunk = contacts[start : start + BULK_CHUNK]
+        batch = []
+        for idx, (phone_norm, name) in enumerate(chunk, start=1):
+            parts = name.split() if name else []
+            batch.append(
+                InputPhoneContact(
+                    client_id=idx,
+                    phone=phone_norm,
+                    first_name=parts[0] if parts else "Клиент",
+                    last_name=" ".join(parts[1:]),
+                )
+            )
+        result = await client(ImportContactsRequest(batch))
+        by_client = {
+            int(i.client_id): int(i.user_id) for i in getattr(result, "imported", [])
+        }
+        retry = {int(c) for c in (getattr(result, "retry_contacts", None) or [])}
+        for idx, (phone_norm, _name) in enumerate(chunk, start=1):
+            if idx in by_client:
+                found[phone_norm] = by_client[idx]
+            elif idx in retry:
+                limited.add(phone_norm)
+            else:
+                found[phone_norm] = None
+    return found, limited
+
+
 class TelegramUserbotSender:
     """Отправка через одну Telethon-сессию."""
 
@@ -1088,6 +1135,21 @@ class TelegramUserbotSender:
                 "Telethon send failed to %s / tg_id=%s", phone_norm, tg_user_id
             )
             return SendResult(ok=False, status="failed", error=str(exc))
+
+    async def resolve_phones(
+        self, contacts: list[tuple[str, str]]
+    ) -> tuple[dict[str, int | None], set[str]]:
+        """Пакетная проверка номеров (см. bulk_resolve_phones). Ошибки не бросает."""
+        if not self.available or not contacts:
+            return {}, set()
+        try:
+            from senders.telegram_chat import telegram_session
+
+            async with telegram_session(self.session_file, self.account_id) as client:
+                return await bulk_resolve_phones(client, contacts)
+        except Exception:
+            logger.warning("bulk resolve phones failed", exc_info=True)
+            return {}, set()
 
     async def disconnect(self) -> None:
         from senders.telegram_chat import release_session
