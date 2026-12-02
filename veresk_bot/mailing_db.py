@@ -1637,6 +1637,65 @@ async def delete_campaign(campaign_id: int) -> str | None:
     return await _run_db(_delete)
 
 
+async def retry_failed_recipients(campaign_id: int) -> tuple[str, int]:
+    """Вернуть получателей с ошибкой в очередь и снова запустить рассылку.
+
+    Возвращает (код, сколько возвращено): ok | not_found | not_retryable | nothing_to_retry.
+    Повторный вызов безопасен: после первого ошибочных не остаётся.
+    """
+
+    def _retry() -> tuple[str, int]:
+        with _connect() as db:
+            row = db.execute(
+                "SELECT status FROM campaigns WHERE id = ?", (campaign_id,)
+            ).fetchone()
+            if not row:
+                return "not_found", 0
+            if row["status"] not in ("done", "error", "cancelled"):
+                return "not_retryable", 0
+            cur = db.execute(
+                """
+                UPDATE campaign_recipients
+                SET status = 'pending', error = NULL, sent_at = NULL
+                WHERE campaign_id = ? AND status = 'failed'
+                """,
+                (campaign_id,),
+            )
+            moved = int(cur.rowcount or 0)
+            if not moved:
+                return "nothing_to_retry", 0
+            stats = db.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status IN ('sent','delivered') THEN 1 ELSE 0 END) AS sent,
+                    SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END) AS deliv,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+                FROM campaign_recipients WHERE campaign_id = ?
+                """,
+                (campaign_id,),
+            ).fetchone()
+            db.execute(
+                """
+                UPDATE campaigns SET
+                    status = 'sending',
+                    sent_count = ?, delivered_count = ?, failed_count = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    int(stats["sent"] or 0),
+                    int(stats["deliv"] or 0),
+                    int(stats["failed"] or 0),
+                    _now(),
+                    campaign_id,
+                ),
+            )
+            db.commit()
+            return "ok", moved
+
+    return await _run_db(_retry)
+
+
 async def cancel_campaign_send(campaign_id: int) -> str | None:
     """Останавливает отправку: pending получатели снимаются с очереди."""
 

@@ -13,3 +13,4 @@ Append-only. Newest entries at the bottom.
 
 - 2026-12-02: запущен в режиме grow. Написана страница [[telegram-recipient-lookup]]
   (поиск получателей в Telegram) по коду `veresk_bot/senders/` и `veresk_bot/mailing_db.py`; остальное не обследовано.
+- 2026-12-02: страница [[campaign-status-and-retry]] (статус «Не доставлена»/«Частично», повтор неудачных).

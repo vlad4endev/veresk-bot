@@ -1094,6 +1094,16 @@
         '<button class="btn danger-ghost" type="button" id="btnCancelSend">Остановить очередь</button>'
       );
     }
+    if (c.can_retry_failed) {
+      const failedN = c.failed_count || 0;
+      const label =
+        okCount === 0
+          ? `Повторить рассылку (${fmtNum(failedN)})`
+          : `Повторить неудачные (${fmtNum(failedN)})`;
+      toolbarParts.push(
+        `<button class="btn primary" type="button" id="btnRetryFailed">${esc(label)}</button>`
+      );
+    }
     if (started || canEdit) {
       toolbarParts.push(
         '<button class="btn" type="button" id="btnRepeat">Повторить как новую</button>'
@@ -1201,6 +1211,30 @@
           err.message ||
           "Не удалось остановить";
         alert(detail);
+      }
+    });
+    $("#btnRetryFailed")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      const failedN = c.failed_count || 0;
+      if (
+        !confirm(
+          `Отправить повторно ${fmtNum(failedN)} получателям с ошибкой? Тем, кому уже ушло, сообщение не придёт второй раз.`
+        )
+      ) {
+        return;
+      }
+      btn.disabled = true;
+      try {
+        await AdminAPI.patchCampaign(c.id, { retry_failed: true });
+        openDetail(c.id);
+      } catch (err) {
+        btn.disabled = false;
+        alert(
+          err.data?.message ||
+            err.data?.error ||
+            err.message ||
+            "Не удалось запустить повтор — попробуйте снова"
+        );
       }
     });
     $("#btnDeleteCampaign")?.addEventListener("click", async () => {

@@ -24,6 +24,7 @@ _Пока пусто._
 ## subsystems
 
 - [[telegram-recipient-lookup]] -- поиск получателей в Telegram, фолбэк на MAX, экран проверки
+- [[campaign-status-and-retry]] -- статусы рассылки и повтор неудачных получателей
 
 ## decisions
 

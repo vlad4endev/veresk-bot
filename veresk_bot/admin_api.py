@@ -41,6 +41,7 @@ from mailing_db import (
     create_admin_user,
     create_campaign,
     cancel_campaign_send,
+    retry_failed_recipients,
     delete_campaign,
     create_personal_message,
     delete_admin_session,
@@ -1649,7 +1650,12 @@ def _campaign_public(c: dict) -> dict:
         stamp = c.get("updated_at") or c.get("created_at")
         when = f"Отправлена {_format_dt_short(stamp)}"
         when_short = _format_dt_short(stamp)
-        if failed:
+        if failed and not ok_count:
+            # Ни одно сообщение не ушло — не выдаём это за успех
+            label, sclass = "Не доставлена", "err"
+            when = f"Не доставлена {_format_dt_short(stamp)} · {failed} с ошибкой"
+        elif failed:
+            label, sclass = "Частично", "plan"
             when += f" · {failed} с ошибкой"
     elif status == "draft":
         when = f"Черновик · {total} в очереди" if total else "Черновик · ещё не отправлена"
@@ -1684,6 +1690,7 @@ def _campaign_public(c: dict) -> dict:
         "ok_count": ok_count,
         "failed_count": failed,
         "pending_count": pending,
+        "can_retry_failed": failed > 0 and status in ("done", "error", "cancelled"),
         "created_at": c.get("created_at"),
         "updated_at": c.get("updated_at"),
         "media_path": media_path,
@@ -1987,6 +1994,29 @@ async def handle_campaign_patch(request: web.Request) -> web.Response:
     existing = await get_campaign(cid)
     if not existing:
         return _json({"error": "not_found"}, status=404)
+
+    if body.get("retry_failed"):
+        code, moved = await retry_failed_recipients(cid)
+        if code == "not_found":
+            return _json({"error": "not_found"}, status=404)
+        if code == "not_retryable":
+            return _json(
+                {
+                    "error": "not_retryable",
+                    "message": "Повторить можно только завершённую или остановленную рассылку",
+                },
+                status=400,
+            )
+        if code == "nothing_to_retry":
+            return _json(
+                {
+                    "error": "nothing_to_retry",
+                    "message": "Нет получателей с ошибкой — повторять нечего",
+                },
+                status=409,
+            )
+        c = await get_campaign(cid)
+        return _json({**_campaign_public(c), "requeued": moved})
 
     if body.get("cancel_send"):
         if existing["status"] != "sending":
