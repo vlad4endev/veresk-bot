@@ -938,6 +938,65 @@ def remove_session_file(session_file: str) -> None:
             logger.warning("Не удалось удалить session file %s", p)
 
 
+NOT_FOUND_STATUS = "not_found"
+USER_NOT_FOUND_ERROR = "Не удалось найти пользователя в Telegram"
+IMPORT_LIMIT_ERROR = (
+    "Не удалось найти пользователя в Telegram: "
+    "лимит импорта контактов, повторите позже"
+)
+
+
+async def _resolve_telegram_user(
+    client: Any,
+    *,
+    phone_norm: str,
+    name: str,
+    tg_user_id: int | None,
+) -> tuple[Any | None, str]:
+    """Найти получателя: по id, затем по телефону. Вернуть (user, причина промаха).
+
+    get_entity(id) работает только если access_hash уже в кэше сессии —
+    для id, взятых от другого аккаунта/бота, это почти всегда промах,
+    поэтому дальше идём по номеру.
+    """
+    from telethon.tl.functions.contacts import ImportContactsRequest
+    from telethon.tl.types import InputPhoneContact
+
+    if tg_user_id is not None:
+        try:
+            return await client.get_entity(int(tg_user_id)), ""
+        except Exception:
+            logger.debug(
+                "get_entity(tg_user_id=%s) failed, fallback to phone",
+                tg_user_id,
+                exc_info=True,
+            )
+    if not phone_norm:
+        return None, USER_NOT_FOUND_ERROR
+
+    parts = name.split() if name else []
+    contact = InputPhoneContact(
+        client_id=0,
+        phone=phone_norm,
+        first_name=parts[0] if parts else "Клиент",
+        last_name=" ".join(parts[1:]),
+    )
+    result = await client(ImportContactsRequest([contact]))
+    if result.users:
+        return result.users[0], ""
+    # Номер уже в контактах (импорт ничего «нового» не вернул) — берём из них
+    try:
+        user = await client.get_entity(phone_norm)
+        if user:
+            return user, ""
+    except Exception:
+        logger.debug("get_entity(%s) failed", phone_norm, exc_info=True)
+    if getattr(result, "retry_contacts", None):
+        logger.warning("Telegram: лимит ImportContacts для %s", phone_norm)
+        return None, IMPORT_LIMIT_ERROR
+    return None, USER_NOT_FOUND_ERROR
+
+
 class TelegramUserbotSender:
     """Отправка через одну Telethon-сессию."""
 
@@ -962,8 +1021,6 @@ class TelegramUserbotSender:
         if not self.available:
             return SendResult(ok=False, status="failed", error="Telethon не настроен")
         try:
-            from telethon.tl.functions.contacts import ImportContactsRequest
-            from telethon.tl.types import InputPhoneContact
             from telethon.errors import FloodWaitError
             from senders.telegram_chat import telegram_session
         except ImportError:
@@ -972,43 +1029,17 @@ class TelegramUserbotSender:
         phone_norm = _normalize_phone(phone) if phone else ""
         try:
             async with telegram_session(self.session_file, self.account_id) as client:
-                user = None
-                # 1) Прямая отправка по известному Telegram id из базы
-                if tg_user_id is not None:
-                    try:
-                        user = await client.get_entity(int(tg_user_id))
-                    except Exception:
-                        logger.debug(
-                            "get_entity(tg_user_id=%s) failed, fallback to phone",
-                            tg_user_id,
-                            exc_info=True,
-                        )
-                        user = None
-                # 2) Импорт контакта по телефону → сообщение от имени аккаунта
-                if user is None and phone_norm:
-                    contact = InputPhoneContact(
-                        client_id=0,
-                        phone=phone_norm,
-                        first_name=name.split()[0] if name else "Клиент",
-                        last_name=(
-                            " ".join(name.split()[1:])
-                            if name and len(name.split()) > 1
-                            else ""
-                        ),
-                    )
-                    result = await client(ImportContactsRequest([contact]))
-                    if result.users:
-                        user = result.users[0]
-                    if not user:
-                        try:
-                            user = await client.get_entity(phone_norm)
-                        except Exception:
-                            user = None
+                user, miss_reason = await _resolve_telegram_user(
+                    client,
+                    phone_norm=phone_norm,
+                    name=name,
+                    tg_user_id=tg_user_id,
+                )
                 if not user:
                     return SendResult(
                         ok=False,
-                        status="failed",
-                        error="Не удалось найти пользователя в Telegram",
+                        status=NOT_FOUND_STATUS,
+                        error=miss_reason,
                     )
                 media = (media_path or "").strip()
                 if media:

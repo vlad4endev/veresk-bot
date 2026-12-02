@@ -36,7 +36,7 @@ from mailing_db import (
 from senders.matching import normalize_channel, resolve_max_user_id_sync
 from senders.max_bot import MaxBotSender
 from senders.max_userbot import MaxUserbotSender
-from senders.telegram_userbot import TelegramUserbotSender
+from senders.telegram_userbot import NOT_FOUND_STATUS, TelegramUserbotSender
 
 logger = logging.getLogger(__name__)
 
@@ -113,8 +113,13 @@ async def _send_via_channel(
     media_filename: str | None = None,
     media_mime: str | None = None,
     segment: str | None = None,
+    allow_fallback: bool = True,
 ) -> tuple[bool, str, str | None]:
-    """Возвращает (ok, status, error). status: sent | failed | deferred."""
+    """Возвращает (ok, status, error). status: sent | failed | deferred.
+
+    Если получателя нет в Telegram (not_found), пробуем MAX — человек
+    без Telegram не должен выпадать из рассылки в «ошибку».
+    """
     try:
         discount = await get_active_discount_text(segment=segment)
     except Exception:
@@ -145,6 +150,29 @@ async def _send_via_channel(
                 "ok",
                 account.get("label") or account["id"],
             )
+        if (
+            result.status == NOT_FOUND_STATUS
+            and allow_fallback
+            and (phone or max_user_id is not None)
+        ):
+            ok, status, error = await _send_via_channel(
+                "max",
+                phone=phone,
+                name=name,
+                text=text,
+                max_user_id=max_user_id,
+                media_path=media_path,
+                media_filename=media_filename,
+                media_mime=media_mime,
+                segment=segment,
+                allow_fallback=False,
+            )
+            if ok:
+                logger.info("TG не найден → отправлено через MAX: %s", name or phone)
+                return ok, status, error
+            logger.info("TG не найден, MAX-фолбэк не сработал: %s", error)
+        if result.status == NOT_FOUND_STATUS:
+            return False, "failed", result.error
         return result.ok, result.status, result.error
 
     if ch == "max":
