@@ -61,6 +61,8 @@ from mailing_db import (
     list_campaign_recipients,
     list_campaigns,
     list_customers,
+    list_tg_check,
+    tg_check_counts,
     get_order_stats_for_customer,
     list_events_for_customer,
     list_messages_for_customer,
@@ -968,6 +970,84 @@ async def handle_posiflora_settings_save(request: web.Request) -> web.Response:
 
 
 # ── clients ────────────────────────────────────────────────────────────────
+
+
+def _tg_check_status(row: dict[str, Any]) -> str:
+    if row.get("tg_user_id"):
+        return "found"
+    if row.get("tg_status") == "none":
+        return "none"
+    return "unknown"
+
+
+async def handle_telegram_check_list(request: web.Request) -> web.Response:
+    """Экран «Проверка Telegram»: сводка, список клиентов и состояние задачи."""
+    err = await _require_perm(request, "clients")
+    if err:
+        return err
+    from senders import telegram_check
+
+    status = request.query.get("status") or None
+    try:
+        page = max(1, int(request.query.get("page", "1")))
+        page_size = min(max(1, int(request.query.get("page_size", "50"))), 200)
+    except ValueError:
+        return _json({"error": "invalid_params"}, status=400)
+    rows, total = await list_tg_check(
+        status=status,
+        search=request.query.get("search") or None,
+        page=page,
+        page_size=page_size,
+    )
+    items = [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "phone": r["phone"],
+            "status": _tg_check_status(r) if r["phone"] else "no_phone",
+            "checked_at": r.get("tg_checked_at"),
+        }
+        for r in rows
+    ]
+    return _json(
+        {
+            "counts": await tg_check_counts(),
+            "items": items,
+            "total": total,
+            "job": telegram_check.get_job(),
+            "max_per_run": telegram_check.MAX_PER_RUN,
+        }
+    )
+
+
+async def handle_telegram_check_run(request: web.Request) -> web.Response:
+    """Запустить фоновую проверку номеров в Telegram."""
+    err = await _require_perm(request, "clients")
+    if err:
+        return err
+    from senders import telegram_check
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    scope = str((body or {}).get("scope") or "unchecked")
+    if scope not in telegram_check.SCOPES:
+        return _json({"error": "invalid_scope"}, status=400)
+    if telegram_check.is_running():
+        return _json({"ok": True, "already_running": True, "job": telegram_check.get_job()})
+    asyncio.create_task(telegram_check.run_check(scope), name="telegram-check")
+    await asyncio.sleep(0)
+    return _json({"ok": True, "job": telegram_check.get_job()})
+
+
+async def handle_telegram_check_status(request: web.Request) -> web.Response:
+    err = await _require_perm(request, "clients")
+    if err:
+        return err
+    from senders import telegram_check
+
+    return _json({"job": telegram_check.get_job(), "counts": await tg_check_counts()})
 
 
 async def handle_clients_list(request: web.Request) -> web.Response:
@@ -6582,6 +6662,9 @@ def setup_admin_routes(app: web.Application) -> None:
         ("/api/admin/posiflora/settings", handle_posiflora_settings_save, "POST"),
         ("/api/admin/clients", handle_clients_list, "GET"),
         ("/api/admin/clients/{id}", handle_client_detail, "GET"),
+        ("/api/admin/telegram-check", handle_telegram_check_list, "GET"),
+        ("/api/admin/telegram-check/run", handle_telegram_check_run, "POST"),
+        ("/api/admin/telegram-check/status", handle_telegram_check_status, "GET"),
         ("/api/admin/channel-subscribers", handle_channel_subscribers_list, "GET"),
         ("/api/admin/channel-subscribers/settings", handle_channel_subscribers_settings, "GET"),
         ("/api/admin/channel-subscribers/settings", handle_channel_subscribers_settings, "POST"),

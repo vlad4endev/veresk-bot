@@ -803,6 +803,129 @@ async def set_customer_tg_absent_by_phone(phone: str) -> None:
     await _run_db(_set)
 
 
+_PHONE_STRIPPED_SQL = (
+    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+    "phone,'+',''),'(',''),')',''),'-',''),' ','')"
+)
+_TG_CHECK_WHERE = {
+    "found": "tg_user_id IS NOT NULL",
+    "none": "tg_user_id IS NULL AND tg_status = 'none'",
+    "unknown": f"tg_user_id IS NULL AND tg_status IS NULL AND length({_PHONE_STRIPPED_SQL}) >= 10",
+    "no_phone": f"tg_user_id IS NULL AND length({_PHONE_STRIPPED_SQL}) < 10",
+}
+
+
+async def tg_check_counts() -> dict[str, int]:
+    """Сколько клиентов в каждом статусе проверки Telegram."""
+
+    def _count() -> dict[str, int]:
+        with _connect() as db:
+            out = {
+                key: int(
+                    db.execute(
+                        f"SELECT COUNT(*) FROM customers WHERE NOT {_MESSENGER_STUB_SQL}"
+                        f" AND {cond}"
+                    ).fetchone()[0]
+                )
+                for key, cond in _TG_CHECK_WHERE.items()
+            }
+        out["total"] = sum(out.values())
+        return out
+
+    return await _run_db(_count)
+
+
+async def list_tg_check(
+    *,
+    status: str | None = None,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> tuple[list[dict[str, Any]], int]:
+    page = max(1, page)
+
+    def _list() -> tuple[list[dict[str, Any]], int]:
+        where = [f"NOT {_MESSENGER_STUB_SQL}"]
+        params: list[Any] = []
+        if status in _TG_CHECK_WHERE:
+            where.append(_TG_CHECK_WHERE[status])
+        if search:
+            q = f"%{search.strip()}%"
+            digits = re.sub(r"\D", "", search)
+            if digits:
+                where.append(
+                    f"(name LIKE ? OR phone LIKE ? OR {_PHONE_STRIPPED_SQL} LIKE ?)"
+                )
+                params.extend([q, q, f"%{digits}%"])
+            else:
+                where.append("(name LIKE ? OR phone LIKE ?)")
+                params.extend([q, q])
+        clause = " AND ".join(where)
+        with _connect() as db:
+            total = int(
+                db.execute(
+                    f"SELECT COUNT(*) FROM customers WHERE {clause}", params
+                ).fetchone()[0]
+            )
+            rows = db.execute(
+                f"""
+                SELECT id, name, phone, tg_user_id, tg_status, tg_checked_at
+                FROM customers WHERE {clause}
+                ORDER BY name COLLATE NOCASE
+                LIMIT ? OFFSET ?
+                """,
+                [*params, page_size, (page - 1) * page_size],
+            ).fetchall()
+        return [dict(r) for r in rows], total
+
+    return await _run_db(_list)
+
+
+async def customers_for_tg_check(scope: str, limit: int) -> list[dict[str, Any]]:
+    """Клиенты для проверки: scope 'unchecked' (не проверяли) или 'absent' (перепроверка)."""
+    key = "none" if scope == "absent" else "unknown"
+
+    def _fetch() -> list[dict[str, Any]]:
+        with _connect() as db:
+            rows = db.execute(
+                f"""
+                SELECT id, name, phone FROM customers
+                WHERE NOT {_MESSENGER_STUB_SQL} AND {_TG_CHECK_WHERE[key]}
+                ORDER BY id LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    return await _run_db(_fetch)
+
+
+async def apply_tg_check(results: list[tuple[int, int | None]]) -> None:
+    """Записать итог проверки: (customer_id, tg_id | None) одной транзакцией."""
+    if not results:
+        return
+    now = _now()
+
+    def _apply() -> None:
+        with _connect() as db:
+            for cust_id, tg_id in results:
+                if tg_id is not None:
+                    db.execute(
+                        "UPDATE customers SET tg_user_id = ?, tg_status = 'found',"
+                        " tg_checked_at = ? WHERE id = ?",
+                        (int(tg_id), now, cust_id),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE customers SET tg_status = 'none', tg_checked_at = ?"
+                        " WHERE id = ? AND tg_user_id IS NULL",
+                        (now, cust_id),
+                    )
+            db.commit()
+
+    await _run_db(_apply)
+
+
 async def set_customer_max_by_phone(phone: str, max_user_id: int) -> None:
     """Привязывает MAX user id к клиенту по телефону."""
     target = _phone_digits(phone)

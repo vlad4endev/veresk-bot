@@ -242,6 +242,7 @@
     if (tab === "home") loadHome();
     if (tab === "clients") {
       if (clientsView === "subscribers") loadSubscribers();
+      else if (clientsView === "tgcheck") loadTgCheck();
       else loadClients();
     }
     if (tab === "bots") loadBotsStatus();
@@ -1310,7 +1311,7 @@
   let clientSegment = "all";
   let clientSearch = "";
   let clientsSearchTimer = null;
-  let clientsView = "base"; // base | subscribers
+  let clientsView = "base"; // base | subscribers | tgcheck
   let subsFilter = "member"; // member|new|left|survey|no_survey|all
   let subsNewDays = 3;
   let subsSearch = "";
@@ -1347,12 +1348,19 @@
       subsPane.classList.toggle("active", clientsView === "subscribers");
       subsPane.hidden = clientsView !== "subscribers";
     }
+    const tgPane = $("#clientsPaneTg");
+    if (tgPane) {
+      tgPane.classList.toggle("active", clientsView === "tgcheck");
+      tgPane.hidden = clientsView !== "tgcheck";
+    }
     const desc = $("#clientsPageDesc");
     if (desc) {
       desc.textContent =
         clientsView === "subscribers"
           ? `Подписчики Telegram-канала. Новые — ${subsNewPeriodHint(subsNewDays)}.`
-          : "База из Posiflora. Сегменты считаются автоматически.";
+          : clientsView === "tgcheck"
+            ? "Проверка, у кого из клиентов есть Telegram."
+            : "База из Posiflora. Сегменты считаются автоматически.";
     }
     if ($("#btnSync")) $("#btnSync").hidden = clientsView !== "base";
     if ($("#btnSubsSync")) $("#btnSubsSync").hidden = clientsView !== "subscribers";
@@ -1360,9 +1368,11 @@
   }
 
   function setClientsView(view) {
-    clientsView = view === "subscribers" ? "subscribers" : "base";
+    clientsView = ["subscribers", "tgcheck"].includes(view) ? view : "base";
     applyClientsViewUi();
+    if (clientsView !== "tgcheck") stopTgcPolling();
     if (clientsView === "subscribers") loadSubscribers();
+    else if (clientsView === "tgcheck") loadTgCheck();
     else loadClients();
   }
 
@@ -1399,6 +1409,147 @@
 
   $$(".clients-tab").forEach((btn) => {
     btn.addEventListener("click", () => setClientsView(btn.dataset.clientsTab || "base"));
+  });
+
+  // ── проверка Telegram ───────────────────────────────────────────────────
+
+  const TGC_STATUS = {
+    found: { cls: "new", label: "Есть в Telegram" },
+    none: { cls: "inactive", label: "Нет в Telegram" },
+    unknown: { cls: "other", label: "Не проверен" },
+    no_phone: { cls: "other", label: "Нет телефона" },
+  };
+  const TGC_CARDS = [
+    ["all", "Всего клиентов", "total"],
+    ["found", "Есть в Telegram", "found"],
+    ["none", "Нет в Telegram", "none"],
+    ["unknown", "Не проверены", "unknown"],
+  ];
+  let tgcFilter = "all";
+  let tgcSearch = "";
+  let tgcSearchTimer = null;
+  let tgcPollTimer = null;
+
+  function stopTgcPolling() {
+    clearTimeout(tgcPollTimer);
+    tgcPollTimer = null;
+  }
+
+  function tgcDate(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime())
+      ? "—"
+      : d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function renderTgcCards(counts) {
+    const box = $("#tgcCards");
+    if (!box) return;
+    box.innerHTML = TGC_CARDS.map(
+      ([key, label, field]) => `<button type="button" class="tgc-card${tgcFilter === key ? " on" : ""}" data-tgc="${key}" aria-pressed="${tgcFilter === key}">
+        <span class="tgc-card-n">${fmtNum(counts?.[field] ?? 0)}</span>
+        <span class="tgc-card-l">${esc(label)}</span>
+      </button>`
+    ).join("");
+    box.querySelectorAll("[data-tgc]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        tgcFilter = btn.dataset.tgc;
+        loadTgCheck();
+      })
+    );
+  }
+
+  function renderTgcJob(job, counts) {
+    const wrap = $("#tgcJob");
+    const running = job?.state === "running";
+    const done = ["done", "limited", "error"].includes(job?.state);
+    const btns = [$("#tgcRunUnchecked"), $("#tgcRunAbsent")];
+    btns.forEach((b) => b && (b.disabled = running));
+    if ($("#tgcRunUnchecked")) $("#tgcRunUnchecked").disabled = running || !(counts?.unknown > 0);
+    if ($("#tgcRunAbsent")) $("#tgcRunAbsent").disabled = running || !(counts?.none > 0);
+    if (!wrap) return;
+    wrap.hidden = !(running || done);
+    wrap.classList.toggle("is-error", job?.state === "error");
+    wrap.classList.toggle("is-warn", job?.state === "limited");
+    if (wrap.hidden) return;
+    const total = job.total || 0;
+    const pct = total ? Math.min(100, Math.round(((job.done || 0) / total) * 100)) : running ? 4 : 100;
+    $("#tgcBarFill").style.width = pct + "%";
+    const stats = `проверено ${fmtNum(job.done || 0)} из ${fmtNum(total)} · есть в Telegram: ${fmtNum(job.found || 0)} · нет: ${fmtNum(job.absent || 0)}`;
+    $("#tgcJobText").textContent = running
+      ? `Идёт проверка: ${stats}`
+      : job.message
+        ? `${job.message}. ${stats}`
+        : `Проверка завершена: ${stats}`;
+  }
+
+  async function loadTgCheck({ silent = false } = {}) {
+    const box = $("#tgcBody");
+    if (!box) return;
+    if (!silent) box.innerHTML = '<tr><td colspan="3" class="loading">Загрузка…</td></tr>';
+    try {
+      const params = { page_size: 100 };
+      if (tgcFilter !== "all") params.status = tgcFilter;
+      if (tgcSearch) params.search = tgcSearch;
+      const data = await AdminAPI.tgCheck(params);
+      renderTgcCards(data.counts);
+      renderTgcJob(data.job, data.counts);
+      if (!data.items.length) {
+        const msg = tgcSearch || tgcFilter !== "all" ? "Никого не нашли" : "Клиентов пока нет — синхронизируйте базу";
+        box.innerHTML = `<tr><td colspan="3"><div class="empty-state"><div class="t">${msg}</div></div></td></tr>`;
+      } else {
+        box.innerHTML = data.items
+          .map((c) => {
+            const st = TGC_STATUS[c.status] || TGC_STATUS.unknown;
+            return `<tr class="tgc-row">
+              <td><div class="cl-who"><span class="cl-who-av">${esc(initials(c.name))}</span>
+                <div class="cl-who-b"><div class="nm">${esc(c.name)}</div>${clientPhoneUnderNameHtml(c.phone)}</div></div></td>
+              <td><span class="seg-pill ${st.cls}"><span class="d"></span>${esc(st.label)}</span></td>
+              <td class="hide-mob">${esc(tgcDate(c.checked_at))}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+      $("#tgcHint").textContent =
+        data.items.length === data.total
+          ? `${fmtNum(data.total)} в списке`
+          : `Показано ${fmtNum(data.items.length)} из ${fmtNum(data.total)}`;
+      const running = data.job?.state === "running";
+      if (running) {
+        stopTgcPolling();
+        tgcPollTimer = setTimeout(() => clientsView === "tgcheck" && loadTgCheck({ silent: true }), 2000);
+      } else {
+        stopTgcPolling();
+      }
+    } catch (err) {
+      if (err.status === 401) return showLogin();
+      stopTgcPolling();
+      const msg = err.status === 403 ? "Недостаточно прав" : "Не удалось загрузить — обновите страницу";
+      box.innerHTML = `<tr><td colspan="3"><div class="empty-state"><div class="t">${msg}</div></div></td></tr>`;
+    }
+  }
+
+  async function runTgCheck(scope) {
+    const btns = [$("#tgcRunUnchecked"), $("#tgcRunAbsent")];
+    btns.forEach((b) => b && (b.disabled = true));
+    try {
+      await AdminAPI.tgCheckRun(scope);
+    } catch (err) {
+      if (err.status === 401) return showLogin();
+      alert("Не удалось запустить проверку: " + (err.data?.detail || err.data?.error || err.message));
+    }
+    await loadTgCheck({ silent: true });
+  }
+
+  $("#tgcRunUnchecked")?.addEventListener("click", () => runTgCheck("unchecked"));
+  $("#tgcRunAbsent")?.addEventListener("click", () => runTgCheck("absent"));
+  $("#tgcSearch")?.addEventListener("input", () => {
+    clearTimeout(tgcSearchTimer);
+    tgcSearchTimer = setTimeout(() => {
+      tgcSearch = ($("#tgcSearch").value || "").trim();
+      loadTgCheck();
+    }, 280);
   });
 
   function clientPhoneUnderNameHtml(phone) {

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import tempfile
-import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,23 +20,9 @@ os.environ.update(
 )
 
 
-def _stub_telethon() -> None:
-    """Минимальные заглушки, чтобы тест шёл без установленного telethon."""
-    if "telethon" in sys.modules:
-        return
-    mods = {
-        "telethon": types.ModuleType("telethon"),
-        "telethon.tl": types.ModuleType("telethon.tl"),
-        "telethon.tl.functions": types.ModuleType("telethon.tl.functions"),
-        "telethon.tl.functions.contacts": types.ModuleType("c"),
-        "telethon.tl.types": types.ModuleType("t"),
-    }
-    mods["telethon.tl.functions.contacts"].ImportContactsRequest = lambda c: ("import", c)
-    mods["telethon.tl.types"].InputPhoneContact = lambda **kw: SimpleNamespace(**kw)
-    sys.modules.update(mods)
+from tests import _telethon_stub  # noqa: E402
 
-
-_stub_telethon()
+_telethon_stub.install()
 
 from senders import dispatcher  # noqa: E402
 from senders.base import SendResult  # noqa: E402

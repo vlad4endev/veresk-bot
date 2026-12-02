@@ -152,6 +152,16 @@ const AdminAPI = (() => {
       return request("/api/admin/clients" + (q ? "?" + q : ""));
     },
     client: (id) => request("/api/admin/clients/" + id),
+    tgCheck: (params = {}) => {
+      const q = new URLSearchParams(params).toString();
+      return request("/api/admin/telegram-check" + (q ? "?" + q : ""));
+    },
+    tgCheckRun: (scope) =>
+      request("/api/admin/telegram-check/run", {
+        method: "POST",
+        body: JSON.stringify({ scope }),
+      }),
+    tgCheckStatus: () => request("/api/admin/telegram-check/status"),
     channelSubscribers: (params = {}) => {
       const q = new URLSearchParams(params).toString();
       return request("/api/admin/channel-subscribers" + (q ? "?" + q : ""));

@@ -279,6 +279,7 @@
           Подписчики
           <span class="clients-tab-badge" id="subsNewBadge" hidden>0</span>
         </button>
+        <button type="button" class="clients-tab" data-clients-tab="tgcheck" role="tab" aria-selected="false">Проверка Telegram</button>
       </div>
 
       <div class="clients-pane active" id="clientsPaneBase" data-clients-pane="base">
@@ -310,6 +311,40 @@
               </tr>
             </thead>
             <tbody id="clientsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="clients-pane" id="clientsPaneTg" data-clients-pane="tgcheck" hidden>
+        <p class="hint tgc-intro">Узнайте заранее, у кого из клиентов есть Telegram. Тем, кого там нет, рассылка сразу уйдёт в MAX, а лимиты Telegram не будут тратиться впустую.</p>
+        <div class="tgc-cards" id="tgcCards" role="group" aria-label="Фильтр по статусу"></div>
+        <div class="tgc-job" id="tgcJob" role="status" aria-live="polite" hidden>
+          <div class="tgc-job-top"><span id="tgcJobText"></span></div>
+          <div class="tgc-bar" aria-hidden="true"><span id="tgcBarFill"></span></div>
+        </div>
+        <div class="clients-toolbar">
+          <div class="tgc-actions">
+            <button type="button" class="btn primary" id="tgcRunUnchecked">Проверить непроверенных</button>
+            <button type="button" class="btn" id="tgcRunAbsent">Перепроверить «Нет в Telegram»</button>
+          </div>
+          <div class="clients-tools">
+            <div class="searchbox clients-search">
+              <svg class="si" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="search" id="tgcSearch" placeholder="Имя или телефон…" autocomplete="off" aria-label="Поиск по клиентам">
+            </div>
+            <p class="hint" id="tgcHint"></p>
+          </div>
+        </div>
+        <div class="tbl-wrap clients-tbl tgc-tbl">
+          <table>
+            <thead>
+              <tr>
+                <th>Клиент</th>
+                <th>Telegram</th>
+                <th class="hide-mob">Проверен</th>
+              </tr>
+            </thead>
+            <tbody id="tgcBody"></tbody>
           </table>
         </div>
       </div>
