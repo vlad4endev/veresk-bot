@@ -7,7 +7,7 @@ sources:
   - code: veresk_bot/mailing_db.py
   - code: veresk_bot/admin_api.py
   - code: veresk_bot/adminapp/js/app.js
-verified_at: 733d729
+verified_at: 0e41121
 ---
 
 # Статусы рассылки и повтор неудачных получателей
