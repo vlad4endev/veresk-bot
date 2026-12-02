@@ -1,0 +1,15 @@
+# Work log
+
+Append-only. Newest entries at the bottom.
+
+---
+
+## [2026-12-02] setup | docs/ wiki scaffolded
+
+- Categories: concepts - architecture - subsystems - decisions - reference - operations - history
+- Baseline commit: `db2e3fc`
+- Created: `docs/{CLAUDE,index,log}.md`, `raw/`, 4 `.claude/commands/docs-*`,
+  and `.claude/scripts/docs-lint.py`
+
+- 2026-12-02: запущен в режиме grow. Написана страница [[telegram-recipient-lookup]]
+  (поиск получателей в Telegram) по коду `veresk_bot/senders/` и `veresk_bot/mailing_db.py`; остальное не обследовано.
