@@ -32,7 +32,7 @@ from ai_compose import (
     save_provider_settings,
     suggest_chat_followups,
 )
-from config import ADMIN_PASSWORD, ADMIN_USERNAME, BOT_TOKEN
+from config import ADMIN_PASSWORD, ADMIN_USERNAME, BOT_TOKEN, MAILING_SEND_INTERVAL
 from mailing_db import (
     add_campaign_recipients,
     all_permissions_map,
@@ -42,6 +42,9 @@ from mailing_db import (
     create_campaign,
     cancel_campaign_send,
     retry_failed_recipients,
+    count_pending_ahead,
+    explain_mailing_account_availability,
+    get_dispatcher_state,
     delete_campaign,
     create_personal_message,
     delete_admin_session,
@@ -1704,12 +1707,56 @@ def _campaign_public(c: dict) -> dict:
     }
 
 
+async def _attach_queue_notes(items: list[dict]) -> None:
+    """Добавить `queue` — понятную причину ожидания — к ожидающим рассылкам."""
+    waiting = [i for i in items if i["status"] in ("sending", "scheduled")]
+    if not waiting:
+        return
+    from queue_status import explain_queue
+
+    state = await get_dispatcher_state()
+    avail = {
+        "tg": await explain_mailing_account_availability("tg_userbot"),
+        "max": await explain_mailing_account_availability("max_userbot"),
+    }
+    from senders.max_bot import MaxBotSender
+
+    if MaxBotSender().available:
+        # Есть официальный MAX-бот — отсутствие личного аккаунта не мешает отправке
+        avail["max"] = {"available": True}
+    block = state.get("block_campaign") or {}
+    now = datetime.now()
+    for item in waiting:
+        ahead = (
+            await count_pending_ahead(int(item["id"]))
+            if item["status"] == "sending"
+            else 0
+        )
+        item["queue"] = explain_queue(
+            item,
+            pending=int(item["pending_count"]),
+            now=now,
+            heartbeat_at=(state.get("heartbeat") or {}).get("updated_at"),
+            block_error=block.get("error"),
+            block_at=block.get("updated_at"),
+            channel_avail={
+                ch: avail[ch]
+                for ch in avail
+                if ch in str(item.get("delivery_channels") or "tg")
+            },
+            ahead=ahead,
+            send_interval=MAILING_SEND_INTERVAL,
+        )
+
+
 async def handle_campaigns_list(request: web.Request) -> web.Response:
     err = await _require_admin(request)
     if err:
         return err
     rows = await list_campaigns()
-    return _json({"items": [_campaign_public(c) for c in rows]})
+    items = [_campaign_public(c) for c in rows]
+    await _attach_queue_notes(items)
+    return _json({"items": items})
 
 
 async def handle_campaign_get(request: web.Request) -> web.Response:
@@ -1723,7 +1770,9 @@ async def handle_campaign_get(request: web.Request) -> web.Response:
     c = await get_campaign(cid)
     if not c:
         return _json({"error": "not_found"}, status=404)
-    return _json(_campaign_public(c))
+    payload = _campaign_public(c)
+    await _attach_queue_notes([payload])
+    return _json(payload)
 
 
 async def handle_mailing_preview(request: web.Request) -> web.Response:

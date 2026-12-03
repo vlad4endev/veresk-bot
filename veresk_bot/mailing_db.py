@@ -119,6 +119,12 @@ CREATE INDEX IF NOT EXISTS idx_recipients_campaign
 CREATE INDEX IF NOT EXISTS idx_recipients_pending
     ON campaign_recipients (status) WHERE status = 'pending';
 
+CREATE TABLE IF NOT EXISTS dispatcher_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS send_accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -2197,6 +2203,70 @@ async def explain_mailing_account_availability(
         "warmup_until": acc.get("warmup_until"),
         "status": acc.get("status"),
     }
+
+
+async def set_dispatcher_state(key: str, value: dict[str, Any] | None) -> None:
+    """Состояние диспетчера для админки (он работает в другом процессе).
+
+    value=None — очистить запись.
+    """
+
+    def _set() -> None:
+        with _connect() as db:
+            if value is None:
+                db.execute("DELETE FROM dispatcher_state WHERE key = ?", (key,))
+            else:
+                db.execute(
+                    "INSERT INTO dispatcher_state (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+                    " updated_at = excluded.updated_at",
+                    (key, json.dumps(value, ensure_ascii=False), _now()),
+                )
+            db.commit()
+
+    await _run_db(_set)
+
+
+async def get_dispatcher_state() -> dict[str, dict[str, Any]]:
+    """Все записи состояния диспетчера: {key: {**value, "updated_at": ...}}."""
+
+    def _get() -> dict[str, dict[str, Any]]:
+        with _connect() as db:
+            rows = db.execute(
+                "SELECT key, value, updated_at FROM dispatcher_state"
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            try:
+                val = json.loads(r["value"])
+            except ValueError:
+                val = {}
+            out[str(r["key"])] = {**(val if isinstance(val, dict) else {}), "updated_at": r["updated_at"]}
+        return out
+
+    return await _run_db(_get)
+
+
+async def count_pending_ahead(campaign_id: int) -> int:
+    """Сколько получателей других рассылок стоят в очереди раньше этой."""
+
+    def _count() -> int:
+        with _connect() as db:
+            row = db.execute(
+                """
+                SELECT COUNT(*) AS n FROM campaign_recipients r
+                JOIN campaigns camp ON camp.id = r.campaign_id
+                WHERE r.status = 'pending' AND camp.status = 'sending'
+                  AND r.campaign_id != ?
+                  AND r.id < COALESCE(
+                      (SELECT MIN(id) FROM campaign_recipients
+                       WHERE campaign_id = ? AND status = 'pending'), 0)
+                """,
+                (campaign_id, campaign_id),
+            ).fetchone()
+        return int(row["n"] or 0)
+
+    return await _run_db(_count)
 
 
 async def bump_account_sent(account_id: int) -> None:

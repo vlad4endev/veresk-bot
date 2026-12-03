@@ -1001,11 +1001,17 @@
             : ""
         }</span>
             <span class="m-status"><span class="d" style="background:${dot[c.status_class] || "var(--ink-3)"}"></span>${esc(c.status_label)}</span>
+            ${c.queue ? `<span class="qres ${esc(c.queue.level)}">${esc(c.queue.title)}</span>` : ""}
           </span>
           <span class="col-chan">${chans}</span>
           <span class="col-status">
             <span class="status ${esc(c.status_class)}"><span class="d" style="background:${dot[c.status_class] || "var(--ink-3)"}"></span>${esc(c.status_label)}</span>
             ${res ? `<div class="res">${res}</div>` : ""}
+            ${
+              c.queue
+                ? `<div class="qres ${esc(c.queue.level)}">${esc(c.queue.title)}</div>`
+                : ""
+            }
           </span>
           <span class="chev"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></span>
         </button>`;
@@ -1122,12 +1128,19 @@
               : `Черновик: ${fmtNum(c.total_count)} получателей готовы. Нажмите «Отправить сейчас», чтобы запустить.`
           }</div>
         </div>`
-      : canCancelSend
+      : canCancelSend && !c.queue
         ? `<div class="notsent">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16h.01"/></svg>
           <div>Идёт отправка: ${fmtNum(okCount)} из ${fmtNum(c.total_count)}. Оставшиеся в очереди можно снять кнопкой «Остановить очередь» выше.</div>
         </div>`
         : "";
+
+    const queueNoteHtml = c.queue
+      ? `<div class="qnote ${esc(c.queue.level)}" role="status">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <div><div class="qt">${esc(c.queue.title)}</div><div class="qx">${esc(c.queue.text)}</div></div>
+        </div>`
+      : "";
 
     const rightBody = `<div class="subh">${started ? "Как дошло" : "Очередь отправки"}</div>
         <div class="dstrip">
@@ -1167,6 +1180,7 @@
                 : ""
             }${msgHtml}<div class="tm">${started ? "✓✓" : ""}</div></div>
           </div>
+          ${queueNoteHtml}
           ${leftActions}
         </div>
         <div class="detail-right">

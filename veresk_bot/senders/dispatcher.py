@@ -34,6 +34,7 @@ from mailing_db import (
     pick_ready_account,
     set_customer_tg_absent_by_phone,
     set_customer_tg_by_phone,
+    set_dispatcher_state,
 )
 from senders.matching import normalize_channel, resolve_max_user_id_sync
 from senders.max_bot import MaxBotSender
@@ -340,6 +341,18 @@ async def _send_via_channel(
     return False, "failed", f"Неизвестный канал: {channel}"
 
 
+async def _note_dispatcher_state(key: str, value: dict[str, Any] | None) -> None:
+    """Записать состояние для админки; сбой записи не должен ломать рассылку."""
+    try:
+        await set_dispatcher_state(key, value)
+    except Exception:
+        logger.debug("Не удалось записать состояние диспетчера %s", key, exc_info=True)
+
+
+def _block_state(error: str | None) -> dict[str, Any] | None:
+    return {"error": error} if error else None
+
+
 def _is_defer(status: str, error: str | None) -> bool:
     if status == "deferred":
         return True
@@ -355,6 +368,7 @@ async def process_campaign_batch() -> int:
     pending = await fetch_pending_recipients(limit=MAILING_BATCH_SIZE)
     await prefetch_telegram_ids(pending)
     processed = 0
+    blocked_by: str | None = None
     for row in pending:
         phone = row.get("customer_phone") or ""
         name = row.get("customer_name") or ""
@@ -405,6 +419,7 @@ async def process_campaign_batch() -> int:
                 row.get("id"),
                 error,
             )
+            blocked_by = error or "deferred"
             break
         await mark_recipient_status(
             int(row["id"]),
@@ -413,6 +428,8 @@ async def process_campaign_batch() -> int:
         )
         processed += 1
         await asyncio.sleep(MAILING_SEND_INTERVAL)
+    if pending:
+        await _note_dispatcher_state("block_campaign", _block_state(blocked_by))
     return processed
 
 
@@ -666,6 +683,7 @@ async def _dispatcher_loop() -> None:
     logger.info("📬 Диспетчер рассылок запущен")
     while True:
         try:
+            await _note_dispatcher_state("heartbeat", {"ok": True})
             await process_auto_greetings()
             try:
                 from channel_subscriptions import process_due_channel_welcomes
