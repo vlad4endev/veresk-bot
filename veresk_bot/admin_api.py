@@ -42,6 +42,8 @@ from mailing_db import (
     create_campaign,
     cancel_campaign_send,
     retry_failed_recipients,
+    CUSTOMER_SORTS,
+    customer_segment_counts,
     count_pending_ahead,
     explain_mailing_account_availability,
     get_dispatcher_state,
@@ -1073,11 +1075,18 @@ async def handle_clients_list(request: web.Request) -> web.Response:
     if segment:
         segment = seg_map.get(segment, segment)
     search = request.query.get("search") or None
-    page = int(request.query.get("page", "1"))
-    page_size = min(int(request.query.get("page_size", "50")), 200)
+    try:
+        page = max(1, int(request.query.get("page", "1")))
+        page_size = min(max(1, int(request.query.get("page_size", "50"))), 200)
+    except ValueError:
+        return _json({"error": "bad_page"}, status=400)
+    sort = request.query.get("sort") or "name"
+    if sort not in CUSTOMER_SORTS:
+        sort = "name"
     rows, total = await list_customers(
-        segment=segment, search=search, page=page, page_size=page_size
+        segment=segment, search=search, page=page, page_size=page_size, sort=sort
     )
+    segment_counts = await customer_segment_counts(search)
     next_events = await next_events_for_customers([c["id"] for c in rows])
     items = []
     for c in rows:
@@ -1111,7 +1120,16 @@ async def handle_clients_list(request: web.Request) -> web.Response:
                 "next_event": next_event,
             }
         )
-    return _json({"items": items, "total": total, "page": page, "page_size": page_size})
+    return _json(
+        {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "sort": sort,
+            "segment_counts": segment_counts,
+        }
+    )
 
 
 async def handle_client_detail(request: web.Request) -> web.Response:

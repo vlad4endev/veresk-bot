@@ -284,21 +284,28 @@
 
       <div class="clients-pane active" id="clientsPaneBase" data-clients-pane="base">
         <div class="clients-toolbar">
-          <div class="seg">
-            <button class="on" data-seg="all">Все</button>
-            <button data-seg="regular">Постоянные</button>
-            <button data-seg="new">Новые</button>
-            <button data-seg="inactive">Давно не заказывали</button>
+          <div class="seg cl-seg" role="group" aria-label="Сегмент клиентов">
+            <button class="on" data-seg="all" aria-pressed="true">Все <span class="seg-n" data-seg-count="all"></span></button>
+            <button data-seg="regular" aria-pressed="false">Постоянные <span class="seg-n" data-seg-count="regular"></span></button>
+            <button data-seg="new" aria-pressed="false">Новые <span class="seg-n" data-seg-count="new"></span></button>
+            <button data-seg="inactive" aria-pressed="false">Давно не заказывали <span class="seg-n" data-seg-count="inactive"></span></button>
           </div>
           <div class="clients-tools">
             <div class="searchbox clients-search">
               <svg class="si" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-              <input type="search" id="clientsSearch" placeholder="Имя или телефон…" autocomplete="off">
+              <input type="search" id="clientsSearch" placeholder="Имя или телефон…" autocomplete="off" aria-label="Поиск клиента по имени или телефону">
             </div>
-            <p class="hint" id="clientsHint"></p>
+            <label class="cl-sort">
+              <span class="sr-only">Порядок списка</span>
+              <select id="clientsSort">
+                <option value="name">По имени</option>
+                <option value="last_order">Недавно заказывали</option>
+                <option value="recent">Новые в базе</option>
+              </select>
+            </label>
           </div>
         </div>
-        <div class="tbl-wrap clients-tbl">
+        <div class="tbl-wrap clients-tbl clients-base-tbl">
           <table>
             <thead>
               <tr>
@@ -306,12 +313,16 @@
                 <th>Сегмент</th>
                 <th>Каналы</th>
                 <th class="hide-mob">Последний заказ</th>
-                <th>Событие</th>
+                <th>Ближайшее событие</th>
                 <th class="th-chev" aria-hidden="true"></th>
               </tr>
             </thead>
             <tbody id="clientsBody"></tbody>
           </table>
+        </div>
+        <div class="cl-foot">
+          <p class="hint" id="clientsHint" aria-live="polite"></p>
+          <button type="button" class="btn" id="clientsMore" hidden>Показать ещё</button>
         </div>
       </div>
 

@@ -260,10 +260,25 @@ def _phone_digits(phone: str) -> str:
     return digits
 
 
+def _name_sort_key(value: str | None) -> str:
+    return (value or "").casefold().replace("ё", "е")
+
+
+def _collate_name(a: str | None, b: str | None) -> int:
+    """Алфавитный порядок имён без учёта регистра для кириллицы.
+
+    Встроенный NOCASE в SQLite понимает только латиницу: «анна» уходила
+    в конец списка после всех имён с заглавной буквы.
+    """
+    ka, kb = _name_sort_key(a), _name_sort_key(b)
+    return (ka > kb) - (ka < kb)
+
+
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DATABASE_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.create_collation("NAME_RU", _collate_name)
     return conn
 
 
@@ -675,39 +690,76 @@ async def get_customer_by_phone(phone: str) -> dict[str, Any] | None:
     return await _run_db(_get)
 
 
+# Порядок списка клиентов: ключ из запроса → ORDER BY (только из белого списка).
+CUSTOMER_SORTS: dict[str, str] = {
+    "name": "name COLLATE NAME_RU, id",
+    # Пустые даты в конец, затем свежие сверху
+    "last_order": "(last_order_at IS NULL OR last_order_at = ''), last_order_at DESC, id DESC",
+    "recent": "(created_in_pf_at IS NULL OR created_in_pf_at = ''), created_in_pf_at DESC, id DESC",
+}
+
+
+def _customer_search_where(search: str | None) -> tuple[list[str], list[Any]]:
+    """Условия поиска по имени и телефону (цифры ищутся без учёта формата)."""
+    where: list[str] = [f"NOT {_MESSENGER_STUB_SQL}"]
+    params: list[Any] = []
+    if not search:
+        return where, params
+    q = f"%{search.strip()}%"
+    digits = re.sub(r"\D", "", search)
+    if digits:
+        stripped = (
+            "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+            "phone,'+',''),'(',''),')',''),'-',''),' ','')"
+        )
+        where.append(f"(name LIKE ? OR phone LIKE ? OR {stripped} LIKE ?)")
+        params.extend([q, q, f"%{digits}%"])
+    else:
+        where.append("(name LIKE ? OR phone LIKE ?)")
+        params.extend([q, q])
+    return where, params
+
+
+async def customer_segment_counts(search: str | None = None) -> dict[str, int]:
+    """Сколько клиентов в каждом сегменте (с тем же поиском) — для фильтров списка."""
+
+    def _count() -> dict[str, int]:
+        where, params = _customer_search_where(search)
+        with _connect() as db:
+            rows = db.execute(
+                f"SELECT segment, COUNT(*) AS n FROM customers WHERE {' AND '.join(where)}"
+                " GROUP BY segment",
+                params,
+            ).fetchall()
+        counts = {"all": 0, "regular": 0, "new": 0, "inactive": 0}
+        for r in rows:
+            n = int(r["n"])
+            counts["all"] += n
+            if r["segment"] in counts:
+                counts[r["segment"]] += n
+        return counts
+
+    return await _run_db(_count)
+
+
 async def list_customers(
     *,
     segment: str | None = None,
     search: str | None = None,
     page: int = 1,
     page_size: int = 50,
+    sort: str = "name",
 ) -> tuple[list[dict[str, Any]], int]:
     page = max(1, page)
     offset = (page - 1) * page_size
+    order_by = CUSTOMER_SORTS.get(sort, CUSTOMER_SORTS["name"])
 
     def _list() -> tuple[list[dict[str, Any]], int]:
         with _connect() as db:
-            where: list[str] = [f"NOT {_MESSENGER_STUB_SQL}"]
-            params: list[Any] = []
+            where, params = _customer_search_where(search)
             if segment and segment != "all":
                 where.append("segment = ?")
                 params.append(segment)
-            if search:
-                q = f"%{search.strip()}%"
-                digits = re.sub(r"\D", "", search)
-                if digits:
-                    # Ищем и по «сырым» цифрам, игнорируя формат +7(999)999-99-99
-                    stripped = (
-                        "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
-                        "phone,'+',''),'(',''),')',''),'-',''),' ','')"
-                    )
-                    where.append(
-                        f"(name LIKE ? OR phone LIKE ? OR {stripped} LIKE ?)"
-                    )
-                    params.extend([q, q, f"%{digits}%"])
-                else:
-                    where.append("(name LIKE ? OR phone LIKE ?)")
-                    params.extend([q, q])
             clause = ("WHERE " + " AND ".join(where)) if where else ""
             total = db.execute(
                 f"SELECT COUNT(*) AS c FROM customers {clause}", params
@@ -715,7 +767,7 @@ async def list_customers(
             rows = db.execute(
                 f"""
                 SELECT * FROM customers {clause}
-                ORDER BY name COLLATE NOCASE
+                ORDER BY {order_by}
                 LIMIT ? OFFSET ?
                 """,
                 [*params, page_size, offset],

@@ -1358,6 +1358,10 @@
 
   let clientSegment = "all";
   let clientSearch = "";
+  let clientSort = "name";
+  let clientPage = 1;
+  let clientsLoadSeq = 0;
+  const CLIENTS_PAGE_SIZE = 100;
   let clientsSearchTimer = null;
   let clientsView = "base"; // base | subscribers | tgcheck
   let subsFilter = "member"; // member|new|left|survey|no_survey|all
@@ -1615,7 +1619,48 @@
     const seg = String(c.segment || "all");
     const cls = ["regular", "new", "inactive"].includes(seg) ? seg : "other";
     const label = c.segment_label || seg;
-    return `<span class="seg-pill ${esc(cls)}"><span class="d"></span>${esc(label)}</span>`;
+    return `<span class="seg-pill ${esc(cls)}" title="${esc(label)}"><span class="d"></span><span class="t">${esc(label)}</span></span>`;
+  }
+
+  /** Стабильный цвет аватара по имени: одинаковые серые круги сливаются в список. */
+  function avatarToneClass(name) {
+    let h = 0;
+    for (const ch of String(name || "")) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+    return `av-t${h % 6}`;
+  }
+
+  function clientRowHtml(c) {
+    return `<tr data-id="${c.id}" tabindex="0" aria-label="Открыть карточку: ${esc(c.name)}">
+          <td>
+            <div class="cl-who">
+              <span class="cl-who-av ${avatarToneClass(c.name)}" aria-hidden="true">${esc(initials(c.name))}</span>
+              <div class="cl-who-b">
+                <div class="nm">${esc(c.name)}</div>
+                ${clientPhoneUnderNameHtml(c.phone)}
+              </div>
+            </div>
+          </td>
+          <td>${clientSegmentPillHtml(c)}</td>
+          <td><div class="ch-cell-inner">${clientChannelsHtml(c.channels, c.messengers)}</div></td>
+          <td class="hide-mob">${clientLastOrderHtml(c)}</td>
+          <td${c.next_event ? "" : ' class="ev-empty"'}>${clientNextEventHtml(c.next_event)}</td>
+          <td class="cl-chev"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></td>
+        </tr>`;
+  }
+
+  function clientsWord(n) {
+    const m10 = n % 10;
+    const m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return "клиент";
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "клиента";
+    return "клиентов";
+  }
+
+  function renderClientSegmentCounts(counts) {
+    $$("#clientsPaneBase [data-seg-count]").forEach((el) => {
+      const n = counts ? counts[el.dataset.segCount] : null;
+      el.textContent = n == null ? "" : fmtNum(n);
+    });
   }
 
   function clientChannelsHtml(channels, messengers) {
@@ -1640,13 +1685,13 @@
   function clientLastOrderHtml(c) {
     const label = c.last_order_label;
     if (!label) {
-      return `<div class="last-order muted"><span class="lo">Нет заказов</span></div>`;
+      return `<div class="last-order muted"><span class="lo">нет заказов</span></div>`;
     }
     return `<div class="last-order"><span class="lo">${esc(label)}</span></div>`;
   }
 
   function clientNextEventHtml(ev) {
-    if (!ev) return '<span class="nev-none">—</span>';
+    if (!ev) return '<span class="nev-none" aria-label="нет событий">—</span>';
     let when = ev.when_label;
     if (ev.days_until > 30 && ev.next_date) {
       const [y, m, d] = ev.next_date.split("-");
@@ -1661,66 +1706,92 @@
     </span>`;
   }
 
-  async function loadClients() {
+  async function loadClients({ append = false } = {}) {
     const box = $("#clientsBody");
-    box.innerHTML = '<tr><td colspan="6" class="loading">Загрузка…</td></tr>';
+    const more = $("#clientsMore");
+    const seq = ++clientsLoadSeq;
+    if (append) {
+      clientPage += 1;
+      more.disabled = true;
+      more.textContent = "Загружаем…";
+    } else {
+      clientPage = 1;
+      more.hidden = true;
+      box.innerHTML = '<tr><td colspan="6" class="loading">Загрузка…</td></tr>';
+    }
     try {
       const params = {
         segment: clientSegment,
-        page_size: 100,
+        sort: clientSort,
+        page: clientPage,
+        page_size: CLIENTS_PAGE_SIZE,
       };
       if (clientSearch) params.search = clientSearch;
       const data = await AdminAPI.clients(params);
-      if (!data.items.length) {
+      if (seq !== clientsLoadSeq) return; // пришёл ответ на устаревший запрос
+      renderClientSegmentCounts(data.segment_counts);
+      if (!data.items.length && !append) {
         const emptyMsg = clientSearch
-          ? "Никого не нашли по запросу"
-          : "Клиентов пока нет — нажмите «Синхронизировать»";
+          ? "Никого не нашли. Проверьте имя или введите последние цифры телефона."
+          : clientSegment !== "all"
+            ? "В этом сегменте пока никого нет."
+            : "Клиентов пока нет — нажмите «Синхронизировать», чтобы загрузить базу из Posiflora.";
         box.innerHTML = `<tr><td colspan="6"><div class="empty-state"><div class="t">${emptyMsg}</div></div></td></tr>`;
-        $("#clientsHint").textContent = clientSearch ? "0 по запросу" : "0 клиентов";
+        $("#clientsHint").textContent = "";
         return;
       }
-      box.innerHTML = data.items
-        .map(
-          (c) => `<tr data-id="${c.id}">
-          <td>
-            <div class="cl-who">
-              <span class="cl-who-av">${esc(initials(c.name))}</span>
-              <div class="cl-who-b">
-                <div class="nm">${esc(c.name)}</div>
-                ${clientPhoneUnderNameHtml(c.phone)}
-              </div>
-            </div>
-          </td>
-          <td>${clientSegmentPillHtml(c)}</td>
-          <td><div class="ch-cell-inner">${clientChannelsHtml(c.channels, c.messengers)}</div></td>
-          <td class="hide-mob">${clientLastOrderHtml(c)}</td>
-          <td>${clientNextEventHtml(c.next_event)}</td>
-          <td class="cl-chev"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6l6 6-6 6"/></svg></td>
-        </tr>`
-        )
-        .join("");
-      box.querySelectorAll("tr[data-id]").forEach((tr) => {
-        tr.addEventListener("click", (e) => {
-          if (e.target.closest("[data-stop]")) return;
-          openClientById(+tr.dataset.id);
-        });
-      });
-      const shown = data.items.length;
+      const html = data.items.map(clientRowHtml).join("");
+      if (append) box.insertAdjacentHTML("beforeend", html);
+      else box.innerHTML = html;
+      const shown = box.querySelectorAll("tr[data-id]").length;
       const total = data.total;
       $("#clientsHint").textContent =
-        shown === total
-          ? `${fmtNum(total)} клиент${total === 1 ? "" : total > 1 && total < 5 ? "а" : "ов"}`
+        shown >= total
+          ? `${fmtNum(total)} ${clientsWord(total)}`
           : `Показано ${fmtNum(shown)} из ${fmtNum(total)}`;
+      const left = Math.max(0, total - shown);
+      more.hidden = left === 0;
+      more.disabled = false;
+      more.textContent = `Показать ещё ${fmtNum(Math.min(left, CLIENTS_PAGE_SIZE))}`;
     } catch (err) {
       if (err.status === 401) return showLogin();
-      box.innerHTML = '<tr><td colspan="6" class="empty-state">Ошибка загрузки</td></tr>';
+      if (append) {
+        clientPage -= 1;
+        more.disabled = false;
+        more.textContent = "Не загрузилось — попробовать ещё раз";
+        return;
+      }
+      box.innerHTML =
+        '<tr><td colspan="6"><div class="empty-state"><div class="t">Не удалось загрузить клиентов — проверьте соединение и обновите страницу.</div></div></td></tr>';
     }
   }
 
+  $("#clientsBody")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-stop]")) return;
+    const tr = e.target.closest("tr[data-id]");
+    if (tr) openClientById(+tr.dataset.id);
+  });
+  $("#clientsBody")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const tr = e.target.closest("tr[data-id]");
+    if (!tr || e.target !== tr) return;
+    e.preventDefault();
+    openClientById(+tr.dataset.id);
+  });
+  $("#clientsMore")?.addEventListener("click", () => loadClients({ append: true }));
+  $("#clientsSort")?.addEventListener("change", (e) => {
+    clientSort = e.target.value || "name";
+    loadClients();
+  });
+
   $$("#clientsPaneBase .seg button").forEach((btn) => {
     btn.addEventListener("click", () => {
-      $$("#clientsPaneBase .seg button").forEach((b) => b.classList.remove("on"));
+      $$("#clientsPaneBase .seg button").forEach((b) => {
+        b.classList.remove("on");
+        b.setAttribute("aria-pressed", "false");
+      });
       btn.classList.add("on");
+      btn.setAttribute("aria-pressed", "true");
       clientSegment = btn.dataset.seg || "all";
       loadClients();
     });
