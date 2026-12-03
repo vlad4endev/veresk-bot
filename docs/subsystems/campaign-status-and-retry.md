@@ -9,7 +9,7 @@ sources:
   - code: veresk_bot/adminapp/js/app.js
   - code: veresk_bot/queue_status.py
   - code: veresk_bot/senders/dispatcher.py
-verified_at: 0e41121
+verified_at: 53f614f
 ---
 
 # Статусы рассылки и повтор неудачных получателей
