@@ -1369,6 +1369,8 @@
   .ms-badge.tg{background:color-mix(in srgb, #2AABEE 16%, var(--surface));color:#0b6e99;}
   .ms-badge.max{background:color-mix(in srgb, var(--max) 16%, var(--surface));color:var(--max);}
   .ms-badge.soft{opacity:.75;font-weight:550;}
+  .contact-chip.chip-muted{color:var(--ink-2);}
+  .contact-chip.chip-muted .ci2{opacity:.55;}
   .ms-badge.none{background:var(--surface-2);color:var(--ink-3);}
   .wiz-context{
     display:flex;align-items:center;gap:10px;flex-wrap:wrap;

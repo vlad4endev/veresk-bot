@@ -2498,14 +2498,7 @@
       $("#clSeg").textContent = c.segment_label;
       let chips = "";
       chips += phoneContactChipHtml(c.phone);
-      String(c.channels || "")
-        .split(",")
-        .forEach((x) => {
-          x = x.trim();
-          if (!x) return;
-          const cl = x === "MAX" ? "max" : "tg";
-          chips += `<span class="contact-chip"><span class="ci2 ${cl}">${cl === "max" ? "MX" : "TG"}</span>${esc(x)}</span>`;
-        });
+      chips += clientMessengerChipsHtml(c.messengers);
       $("#clContacts").innerHTML = chips;
       const bday = (c.events || []).find((e) => e.kind === "bday");
       const anniv = (c.events || []).find((e) => e.kind === "anniv");
@@ -6664,6 +6657,12 @@
       badges.push(
         `<span class="ms-badge tg"${compact ? "" : ' title="Есть Telegram id"'}>Telegram</span>`
       );
+    } else if (tg.absent) {
+      badges.push(
+        `<span class="ms-badge none"${
+          compact ? "" : ' title="По номеру аккаунт Telegram не найден"'
+        }>${compact ? "нет в TG" : "Нет в Telegram"}</span>`
+      );
     } else if (tg.by_phone || tg.reachable) {
       badges.push(
         `<span class="ms-badge tg soft"${
@@ -6680,6 +6679,37 @@
       badges.push(`<span class="ms-badge none">нет</span>`);
     }
     return badges.join("");
+  }
+
+  /** Чипы мессенджеров в карточке клиента: только то, что известно точно. */
+  function clientMessengerChipsHtml(messengers) {
+    const m = messengers || {};
+    const tg = m.tg || {};
+    const mx = m.max || {};
+    const chip = (cls, abbr, text, title, extra = "") =>
+      `<span class="contact-chip${extra}" title="${esc(title)}"><span class="ci2 ${cls}">${abbr}</span>${esc(text)}</span>`;
+    let html = "";
+    if (tg.linked) {
+      html += chip("tg", "TG", "Telegram", "Аккаунт Telegram найден");
+    } else if (tg.absent) {
+      html += chip(
+        "tg",
+        "TG",
+        "Нет в Telegram",
+        "По номеру аккаунт Telegram не найден. Если человек скрыл поиск по номеру в настройках приватности, он мог остаться ненайденным.",
+        " chip-muted"
+      );
+    } else if (tg.reachable) {
+      html += chip(
+        "tg",
+        "TG",
+        "Telegram не проверен",
+        'Есть телефон, но наличие Telegram ещё не проверяли. Проверка: Клиенты → «Проверка Telegram».',
+        " chip-muted"
+      );
+    }
+    if (mx.linked) html += chip("max", "MX", "MAX", "Аккаунт MAX найден");
+    return html;
   }
 
   function clientHasMessenger(c) {

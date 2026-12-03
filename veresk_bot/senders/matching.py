@@ -180,6 +180,9 @@ def customer_messenger_status(customer: dict[str, Any]) -> dict[str, Any]:
     linked=True — точно известен user id (карточка или max_profiles).
     by_phone=True — можно попытаться доставить по телефону (TG ImportContacts /
     MAX userbot), но id ещё не подтверждён.
+    absent=True — проверка по номеру не нашла аккаунт Telegram: `reachable`
+    остаётся True (обычная рассылка ещё попробует MAX), но показывать «есть
+    Telegram» нельзя.
     """
     tg_id = _parse_int(customer.get("tg_user_id"))
     phone_ok = bool(phone_digits(customer.get("phone")))
@@ -187,11 +190,15 @@ def customer_messenger_status(customer: dict[str, Any]) -> dict[str, Any]:
         max_user_id=customer.get("max_user_id"),
         phone=customer.get("phone"),
     )
+    tg_absent = tg_id is None and customer.get("tg_status") == "none"
     return {
         "tg": {
             "linked": tg_id is not None,
             "user_id": tg_id,
-            "by_phone": tg_id is None and phone_ok,
+            "by_phone": tg_id is None and phone_ok and not tg_absent,
+            # Проверка по номеру не нашла аккаунт Telegram (экран «Проверка Telegram»)
+            "absent": tg_absent,
+            "checked_at": customer.get("tg_checked_at") if tg_absent else None,
             "reachable": tg_id is not None or phone_ok,
         },
         "max": {

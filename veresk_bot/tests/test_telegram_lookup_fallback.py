@@ -196,6 +196,21 @@ class BulkAndCacheTests(unittest.TestCase):
             found = {**absent, "tg_user_id": 5}
             self.assertEqual(run(dispatcher._auto_greeting_channel(found)), "max" if dispatcher.prefer_auto_channel_when_both() == "max" else "tg")
 
+    def test_messenger_status_marks_absent_without_hiding_phone_route(self):
+        from senders.matching import customer_messenger_status
+
+        base = {"phone": "+79010000001"}
+        unknown = customer_messenger_status(base)["tg"]
+        self.assertTrue(unknown["by_phone"])
+        self.assertFalse(unknown["absent"])
+        absent = customer_messenger_status({**base, "tg_status": "none"})["tg"]
+        self.assertTrue(absent["absent"])
+        self.assertFalse(absent["by_phone"])
+        self.assertTrue(absent["reachable"])  # обычная рассылка ещё попробует MAX
+        found = customer_messenger_status({**base, "tg_status": "none", "tg_user_id": 5})["tg"]
+        self.assertTrue(found["linked"])
+        self.assertFalse(found["absent"])
+
     def test_prefetch_binds_found_and_marks_absent(self):
         rows = [
             {"customer_phone": "8 (901) 000-00-01", "customer_name": "А", "channel": "tg"},
