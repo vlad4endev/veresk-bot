@@ -9,7 +9,7 @@ sources:
   - code: veresk_bot/senders/telegram_check.py
   - code: veresk_bot/mailing_db.py
   - code: veresk_bot/admin_api.py
-verified_at: af8d046
+verified_at: a81e804
 ---
 
 # Поиск получателей в Telegram и фолбэк на MAX
