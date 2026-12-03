@@ -182,6 +182,21 @@ class BulkAndCacheTests(unittest.TestCase):
             dispatcher.tg_known_absent({"tg_status": "none", "tg_checked_at": fresh, "tg_user_id": 5})
         )
 
+    def test_auto_greeting_skips_customers_absent_in_telegram(self):
+        from datetime import datetime, timedelta
+
+        old = (datetime.now() - timedelta(days=60)).isoformat(timespec="seconds")
+        absent = {
+            "tg_status": "none",
+            "tg_checked_at": old,
+            "customer_phone": "+79010000001",
+            "max_user_id": 7,
+        }
+        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value={"id": 1})):
+            self.assertIsNone(run(dispatcher._auto_greeting_channel(absent)))
+            found = {**absent, "tg_user_id": 5}
+            self.assertEqual(run(dispatcher._auto_greeting_channel(found)), "tg")
+
     def test_prefetch_binds_found_and_marks_absent(self):
         rows = [
             {"customer_phone": "8 (901) 000-00-01", "customer_name": "А", "channel": "tg"},

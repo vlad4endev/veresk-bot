@@ -114,6 +114,11 @@ _TG_ABSENT_TTL = timedelta(days=14)
 _TG_MAX_ACCOUNT_TRIES = 3
 
 
+def tg_marked_absent(row: dict[str, Any]) -> bool:
+    """Статус «нет в Telegram» без срока давности (для автопоздравлений)."""
+    return not row.get("tg_user_id") and row.get("tg_status") == "none"
+
+
 def tg_known_absent(row: dict[str, Any]) -> bool:
     """Номера нет в Telegram: проверяли недавно и id так и не нашли."""
     if row.get("tg_user_id") or row.get("tg_status") != "none":
@@ -558,11 +563,14 @@ async def _resolve_auto_greeting_text(
 
 
 async def _auto_greeting_channel(ev: dict[str, Any]) -> str | None:
-    """Выбрать канал для автопоздравления по реальным идентификаторам клиента."""
-    has_tg = bool(
-        ev.get("tg_user_id")
-        or (ev.get("customer_phone") and not tg_known_absent(ev))
-    )
+    """Выбрать канал для автопоздравления по реальным идентификаторам клиента.
+
+    Клиенты со статусом «нет в Telegram» в автопоздравления не попадают
+    (статус сбрасывается повторной проверкой на экране «Проверка Telegram»).
+    """
+    if tg_marked_absent(ev):
+        return None
+    has_tg = bool(ev.get("tg_user_id") or ev.get("customer_phone"))
     resolved_max = await asyncio.to_thread(
         resolve_max_user_id_sync,
         max_user_id=ev.get("max_user_id"),
