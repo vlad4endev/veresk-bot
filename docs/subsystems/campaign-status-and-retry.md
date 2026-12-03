@@ -43,7 +43,7 @@ verified_at: 53f614f
 Для рассылок `sending` и `scheduled` список и карточка (`GET /api/admin/campaigns[/{id}]`)
 отдают поле `queue`: `code`, `level` (`info|warn|err`), `title`, `text`, `eta_seconds`.
 Его строит чистая функция `explain_queue` (`veresk_bot/queue_status.py`), данные для неё
-собирает `_attach_queue_notes` в `admin_api.py`. Порядок причин, от «не идёт совсем» к «идёт,
+собирает `_attach_queue_notes` в `veresk_bot/admin_api.py`. Порядок причин, от «не идёт совсем» к «идёт,
 но не сразу»: ждёт времени старта → сервис отправки не отвечает → нет аккаунта или исчерпан
 дневной лимит канала → просьба Telegram подождать (FloodWait) → очередь за другими
 рассылками → обычная отправка с оценкой времени.
