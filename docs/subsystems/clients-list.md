@@ -9,7 +9,7 @@ sources:
   - code: veresk_bot/adminapp/js/app.js
   - code: veresk_bot/adminapp/css/admin.css
   - code: veresk_bot/adminapp/index.html
-verified_at: HEAD
+verified_at: dc2d22e
 ---
 
 # Список клиентов в админке
