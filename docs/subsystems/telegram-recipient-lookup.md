@@ -2,14 +2,14 @@
 title: Поиск получателей в Telegram и фолбэк на MAX
 type: subsystem
 created: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-03
 sources:
   - code: veresk_bot/senders/telegram_userbot.py
   - code: veresk_bot/senders/dispatcher.py
   - code: veresk_bot/senders/telegram_check.py
   - code: veresk_bot/mailing_db.py
   - code: veresk_bot/admin_api.py
-verified_at: 0e41121
+verified_at: af8d046
 ---
 
 # Поиск получателей в Telegram и фолбэк на MAX
