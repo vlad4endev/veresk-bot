@@ -19,6 +19,8 @@ from config import MAILING_BATCH_SIZE, MAILING_DISCOUNT_TEXT, MAILING_SEND_INTER
 from mailing_db import (
     activate_due_campaigns,
     auto_mail_send_time_reached,
+    block_account_lookups,
+    bump_account_lookups,
     bump_account_sent,
     create_personal_message,
     fetch_pending_personal,
@@ -31,6 +33,7 @@ from mailing_db import (
     mark_personal_status,
     mark_recipient_status,
     pick_auto_mail_promo,
+    pick_lookup_account,
     pick_ready_account,
     set_customer_tg_absent_by_phone,
     set_customer_tg_by_phone,
@@ -135,7 +138,7 @@ async def prefetch_telegram_ids(rows: list[dict[str, Any]]) -> None:
     """Одним пакетом проверить в Telegram всех получателей без известного id.
 
     Находим id (кладём в row и в карточку клиента) или помечаем «нет в
-    Telegram», чтобы дальше не тратить квоту ImportContacts на каждого.
+    Telegram», чтобы сразу отправить такому клиенту в MAX.
     """
     todo: dict[str, str] = {}
     for row in rows:
@@ -150,11 +153,18 @@ async def prefetch_telegram_ids(rows: list[dict[str, Any]]) -> None:
         todo.setdefault(_normalize_phone(phone), row.get("customer_name") or "")
     if not todo:
         return
-    account = await pick_ready_account("tg_userbot")
+    # Предпроверка тратит дневной лимит поиска; исчерпан — номера найдутся при
+    # самой отправке (по одному, с интервалом рассылки).
+    account = await pick_lookup_account("tg_userbot")
     sender = await _get_tg_sender(account) if account else None
     if not sender:
         return
-    found, _limited = await sender.resolve_phones(list(todo.items()))
+    contacts = list(todo.items())[: int(account["lookups_left"])]
+    batch = await sender.resolve_phones(contacts)
+    await bump_account_lookups(int(account["id"]), batch.queried)
+    if batch.flood_wait:
+        await block_account_lookups(int(account["id"]), batch.flood_wait)
+    found = batch.found
     for phone_norm, tg_id in found.items():
         if tg_id is not None:
             await set_customer_tg_by_phone(phone_norm, tg_id)

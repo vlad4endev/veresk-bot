@@ -21,8 +21,15 @@ def install() -> None:
             "telethon.tl.functions",
             "telethon.tl.functions.contacts",
             "telethon.tl.types",
+            "telethon.errors",
         )
     }
+
+    class FloodWaitError(Exception):
+        seconds = 0
+
+    mods["telethon.errors"].FloodWaitError = FloodWaitError
+    mods["telethon.tl.functions.contacts"].ResolvePhoneRequest = lambda phone: ("resolve", phone)
     mods["telethon.tl.functions.contacts"].ImportContactsRequest = lambda c: ("import", c)
     mods["telethon.tl.types"].InputPhoneContact = lambda **kw: SimpleNamespace(**kw)
     sys.modules.update(mods)

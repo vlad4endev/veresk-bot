@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import uuid
+from dataclasses import dataclass, field
 from datetime import timezone
 from pathlib import Path
 from typing import Any
@@ -946,6 +948,74 @@ IMPORT_LIMIT_ERROR = (
 )
 
 
+# Ответы Telegram «такого номера нет»: номер не зарегистрирован, скрыт
+# приватностью или записан неверно. Это не ошибка аккаунта.
+_PHONE_ABSENT_ERRORS = frozenset({"PHONE_NOT_OCCUPIED", "PHONE_NUMBER_INVALID"})
+
+
+class PhoneLookupFlood(Exception):
+    """Telegram попросил подождать с поиском по номеру (FloodWait)."""
+
+    def __init__(self, seconds: int):
+        super().__init__(f"FloodWait {seconds}s")
+        self.seconds = seconds
+
+
+def _rpc_code(exc: BaseException) -> str:
+    return str(getattr(exc, "message", "") or "").upper()
+
+
+async def lookup_phone(client: Any, phone_norm: str) -> tuple[Any | None, bool]:
+    """Найти пользователя по номеру через contacts.resolvePhone.
+
+    Вернуть (user, known): user — найденный пользователь; known=False — ответ
+    неоднозначный (неизвестная ошибка), номер нельзя помечать отсутствующим.
+    В отличие от ImportContacts ничего не добавляет в контакты аккаунта и не
+    уведомляет человека «ваш контакт теперь в Telegram». Telethon кладёт
+    access_hash из ответа в кэш сессии, поэтому потом отправка по id работает.
+    FloodWait пробрасывается как PhoneLookupFlood.
+    """
+    from telethon.errors import FloodWaitError
+    from telethon.tl.functions.contacts import ResolvePhoneRequest
+
+    try:
+        result = await client(ResolvePhoneRequest(phone=phone_norm.lstrip("+")))
+    except FloodWaitError as exc:
+        raise PhoneLookupFlood(int(getattr(exc, "seconds", 60) or 60)) from exc
+    except Exception as exc:
+        if _rpc_code(exc) in _PHONE_ABSENT_ERRORS:
+            return None, True
+        logger.warning("resolvePhone %s: неожиданный ответ %r", phone_norm, exc)
+        return None, False
+    users = list(getattr(result, "users", None) or [])
+    want = getattr(getattr(result, "peer", None), "user_id", None)
+    for user in users:
+        if want is None or getattr(user, "id", None) == want:
+            return user, True
+    return None, True
+
+
+async def _import_contact_lookup(client: Any, phone_norm: str, name: str) -> tuple[Any | None, str]:
+    """Старый путь через ImportContacts — только если resolvePhone не дал ответа."""
+    from telethon.tl.functions.contacts import ImportContactsRequest
+    from telethon.tl.types import InputPhoneContact
+
+    parts = name.split() if name else []
+    contact = InputPhoneContact(
+        client_id=0,
+        phone=phone_norm,
+        first_name=parts[0] if parts else "Клиент",
+        last_name=" ".join(parts[1:]),
+    )
+    result = await client(ImportContactsRequest([contact]))
+    if result.users:
+        return result.users[0], ""
+    if getattr(result, "retry_contacts", None):
+        logger.warning("Telegram: лимит ImportContacts для %s", phone_norm)
+        return None, IMPORT_LIMIT_ERROR
+    return None, USER_NOT_FOUND_ERROR
+
+
 async def _resolve_telegram_user(
     client: Any,
     *,
@@ -957,11 +1027,9 @@ async def _resolve_telegram_user(
 
     get_entity(id) работает только если access_hash уже в кэше сессии —
     для id, взятых от другого аккаунта/бота, это почти всегда промах,
-    поэтому дальше идём по номеру.
+    поэтому дальше идём по номеру. FloodWait при поиске пробрасывается
+    как PhoneLookupFlood: отправка отложится, а не упадёт.
     """
-    from telethon.tl.functions.contacts import ImportContactsRequest
-    from telethon.tl.types import InputPhoneContact
-
     if tg_user_id is not None:
         try:
             return await client.get_entity(int(tg_user_id)), ""
@@ -974,74 +1042,84 @@ async def _resolve_telegram_user(
     if not phone_norm:
         return None, USER_NOT_FOUND_ERROR
 
-    parts = name.split() if name else []
-    contact = InputPhoneContact(
-        client_id=0,
-        phone=phone_norm,
-        first_name=parts[0] if parts else "Клиент",
-        last_name=" ".join(parts[1:]),
-    )
-    result = await client(ImportContactsRequest([contact]))
-    if result.users:
-        return result.users[0], ""
-    # Номер уже в контактах (импорт ничего «нового» не вернул) — берём из них
+    user, known = await lookup_phone(client, phone_norm)
+    if user:
+        return user, ""
+    # Номер уже в контактах этого аккаунта — берём из них
     try:
         user = await client.get_entity(phone_norm)
         if user:
             return user, ""
     except Exception:
         logger.debug("get_entity(%s) failed", phone_norm, exc_info=True)
-    if getattr(result, "retry_contacts", None):
-        logger.warning("Telegram: лимит ImportContacts для %s", phone_norm)
-        return None, IMPORT_LIMIT_ERROR
-    return None, USER_NOT_FOUND_ERROR
+    if known:
+        return None, USER_NOT_FOUND_ERROR
+    return await _import_contact_lookup(client, phone_norm, name)
 
 
-BULK_CHUNK = 25
+# Случайная пауза между номерами: равномерный ритм похож на робота.
+LOOKUP_PAUSE_RANGE = (1.5, 4.0)
+
+
+@dataclass
+class PhoneLookupBatch:
+    """Итог пакетной проверки номеров.
+
+    found: {phone_norm: tg_id | None} — None значит «нет в Telegram».
+    unknown: номера без ответа (не проверены или ответ неоднозначный) —
+    их нельзя помечать отсутствующими.
+    flood_wait: секунды, если Telegram попросил подождать; проверка остановлена.
+    """
+
+    found: dict[str, int | None] = field(default_factory=dict)
+    unknown: set[str] = field(default_factory=set)
+    flood_wait: int | None = None
+
+    @property
+    def queried(self) -> int:
+        """Сколько запросов к Telegram ушло (для дневного лимита)."""
+        return len(self.found) + (1 if self.flood_wait else 0)
 
 
 async def bulk_resolve_phones(
-    client: Any, contacts: list[tuple[str, str]]
-) -> tuple[dict[str, int | None], set[str]]:
-    """Пакетно проверить номера: {phone_norm: tg_id | None} и номера под лимитом.
+    client: Any,
+    contacts: list[tuple[str, str]],
+    *,
+    pause_range: tuple[float, float] = LOOKUP_PAUSE_RANGE,
+) -> PhoneLookupBatch:
+    """Проверить номера по одному через resolvePhone со случайными паузами.
 
-    Один ImportContacts на BULK_CHUNK номеров вместо запроса на каждого.
-    Импорт кладёт access_hash в кэш сессии — потом отправка по id работает.
-    None — номера нет в Telegram (или скрыт приватностью). Номера, на
-    которые Telegram ответил retry_contacts, возвращаются во втором наборе
-    как «неизвестно», их нельзя помечать отсутствующими.
+    На первом же FloodWait останавливаемся: остальные номера уходят в unknown.
+    Импорт контактов больше не используется — он засорял контакты аккаунта и
+    чаще приводил к ограничениям.
     """
-    from telethon.tl.functions.contacts import ImportContactsRequest
-    from telethon.tl.types import InputPhoneContact
+    batch = PhoneLookupBatch()
+    for idx, (phone_norm, _name) in enumerate(contacts):
+        if idx and pause_range[1] > 0:
+            await asyncio.sleep(random.uniform(*pause_range))
+        try:
+            user, known = await lookup_phone(client, phone_norm)
+        except PhoneLookupFlood as exc:
+            logger.warning("Telegram: FloodWait %ss при проверке номеров", exc.seconds)
+            batch.flood_wait = exc.seconds
+            batch.unknown.update(p for p, _ in contacts[idx:])
+            return batch
+        if user is not None and getattr(user, "id", None):
+            batch.found[phone_norm] = int(user.id)
+        elif known:
+            batch.found[phone_norm] = None
+        else:
+            batch.unknown.add(phone_norm)
+    return batch
 
-    found: dict[str, int | None] = {}
-    limited: set[str] = set()
-    for start in range(0, len(contacts), BULK_CHUNK):
-        chunk = contacts[start : start + BULK_CHUNK]
-        batch = []
-        for idx, (phone_norm, name) in enumerate(chunk, start=1):
-            parts = name.split() if name else []
-            batch.append(
-                InputPhoneContact(
-                    client_id=idx,
-                    phone=phone_norm,
-                    first_name=parts[0] if parts else "Клиент",
-                    last_name=" ".join(parts[1:]),
-                )
-            )
-        result = await client(ImportContactsRequest(batch))
-        by_client = {
-            int(i.client_id): int(i.user_id) for i in getattr(result, "imported", [])
-        }
-        retry = {int(c) for c in (getattr(result, "retry_contacts", None) or [])}
-        for idx, (phone_norm, _name) in enumerate(chunk, start=1):
-            if idx in by_client:
-                found[phone_norm] = by_client[idx]
-            elif idx in retry:
-                limited.add(phone_norm)
-            else:
-                found[phone_norm] = None
-    return found, limited
+
+async def _block_lookups_quietly(account_id: int, seconds: int) -> None:
+    try:
+        from mailing_db import block_account_lookups
+
+        await block_account_lookups(account_id, seconds)
+    except Exception:
+        logger.debug("block_account_lookups failed", exc_info=True)
 
 
 class TelegramUserbotSender:
@@ -1120,9 +1198,11 @@ class TelegramUserbotSender:
                             exc_info=True,
                         )
             return SendResult(ok=True, status="sent")
-        except FloodWaitError as exc:
+        except (FloodWaitError, PhoneLookupFlood) as exc:
             wait = int(getattr(exc, "seconds", 60))
             logger.warning("FloodWait %ss for account %s", wait, self.account_id)
+            if isinstance(exc, PhoneLookupFlood) and self.account_id is not None:
+                await _block_lookups_quietly(self.account_id, wait)
             await asyncio.sleep(min(wait, 120))
             # Не failed: диспетчер оставит pending и повторит позже
             return SendResult(
@@ -1137,19 +1217,22 @@ class TelegramUserbotSender:
             return SendResult(ok=False, status="failed", error=str(exc))
 
     async def resolve_phones(
-        self, contacts: list[tuple[str, str]]
-    ) -> tuple[dict[str, int | None], set[str]]:
+        self,
+        contacts: list[tuple[str, str]],
+        *,
+        pause_range: tuple[float, float] = LOOKUP_PAUSE_RANGE,
+    ) -> PhoneLookupBatch:
         """Пакетная проверка номеров (см. bulk_resolve_phones). Ошибки не бросает."""
         if not self.available or not contacts:
-            return {}, set()
+            return PhoneLookupBatch(unknown={p for p, _ in contacts})
         try:
             from senders.telegram_chat import telegram_session
 
             async with telegram_session(self.session_file, self.account_id) as client:
-                return await bulk_resolve_phones(client, contacts)
+                return await bulk_resolve_phones(client, contacts, pause_range=pause_range)
         except Exception:
             logger.warning("bulk resolve phones failed", exc_info=True)
-            return {}, set()
+            return PhoneLookupBatch(unknown={p for p, _ in contacts})
 
     async def disconnect(self) -> None:
         from senders.telegram_chat import release_session

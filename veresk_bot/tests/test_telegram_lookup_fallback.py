@@ -29,16 +29,52 @@ from senders.base import SendResult  # noqa: E402
 from senders.telegram_userbot import (  # noqa: E402
     IMPORT_LIMIT_ERROR,
     USER_NOT_FOUND_ERROR,
+    PhoneLookupBatch,
+    PhoneLookupFlood,
     _resolve_telegram_user,
     bulk_resolve_phones,
 )
 
 
-def _client(*, entity=None, imported=None, retry=None):
-    async def call(_req):
+class _RpcError(Exception):
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+def _flood(seconds):
+    from telethon.errors import FloodWaitError
+
+    exc = FloodWaitError.__new__(FloodWaitError)
+    exc.seconds = seconds
+    return exc
+
+
+def _is_resolve(req):
+    return type(req).__name__ == "ResolvePhoneRequest" or (
+        isinstance(req, tuple) and req[0] == "resolve"
+    )
+
+
+def _client(*, entity=None, imported=None, retry=None, resolved=None, resolve_error=None):
+    """resolved: пользователь из resolvePhone; resolve_error: исключение resolvePhone.
+
+    По умолчанию resolvePhone отвечает PHONE_NOT_OCCUPIED (номера нет).
+    """
+    calls = []
+
+    async def call(req):
+        calls.append(req)
+        if _is_resolve(req):
+            if resolve_error is not None:
+                raise resolve_error
+            if resolved is None:
+                raise _RpcError("PHONE_NOT_OCCUPIED")
+            return SimpleNamespace(peer=SimpleNamespace(user_id=resolved.id), users=[resolved], chats=[])
         return SimpleNamespace(users=imported or [], retry_contacts=retry or [])
 
     client = AsyncMock(side_effect=call)
+    client.calls = calls
     if entity is None:
         client.get_entity = AsyncMock(side_effect=ValueError("no entity"))
     else:
@@ -51,15 +87,15 @@ def run(coro):
 
 
 class ResolveUserTests(unittest.TestCase):
-    def test_import_returns_user(self):
+    def test_resolve_phone_returns_user_without_import(self):
         user = SimpleNamespace(id=7)
+        client = _client(resolved=user)
         got, why = run(
-            _resolve_telegram_user(
-                _client(imported=[user]), phone_norm="+79990000000", name="Анна", tg_user_id=5
-            )
+            _resolve_telegram_user(client, phone_norm="+79990000000", name="Анна", tg_user_id=5)
         )
         self.assertIs(got, user)
         self.assertEqual(why, "")
+        self.assertTrue(all(_is_resolve(c) for c in client.calls))  # контакты не трогали
 
     def test_already_in_contacts_found_by_phone(self):
         user = SimpleNamespace(id=9)
@@ -70,23 +106,42 @@ class ResolveUserTests(unittest.TestCase):
         )
         self.assertIs(got, user)
 
-    def test_not_registered(self):
+    def test_not_registered_does_not_import(self):
+        client = _client()
         got, why = run(
-            _resolve_telegram_user(
-                _client(), phone_norm="+79990000000", name="Анна", tg_user_id=None
-            )
+            _resolve_telegram_user(client, phone_norm="+79990000000", name="Анна", tg_user_id=None)
         )
         self.assertIsNone(got)
         self.assertEqual(why, USER_NOT_FOUND_ERROR)
+        self.assertEqual(len(client.calls), 1)
+
+    def test_unexpected_error_falls_back_to_import(self):
+        user = SimpleNamespace(id=11)
+        client = _client(resolve_error=_RpcError("SOMETHING_NEW"), imported=[user])
+        got, _ = run(
+            _resolve_telegram_user(client, phone_norm="+79990000000", name="Анна", tg_user_id=None)
+        )
+        self.assertIs(got, user)
 
     def test_import_limit_is_reported_separately(self):
         got, why = run(
             _resolve_telegram_user(
-                _client(retry=[0]), phone_norm="+79990000000", name="Анна", tg_user_id=None
+                _client(resolve_error=_RpcError("SOMETHING_NEW"), retry=[0]),
+                phone_norm="+79990000000", name="Анна", tg_user_id=None,
             )
         )
         self.assertIsNone(got)
         self.assertEqual(why, IMPORT_LIMIT_ERROR)
+
+    def test_flood_wait_is_raised_for_deferral(self):
+        with self.assertRaises(PhoneLookupFlood) as ctx:
+            run(
+                _resolve_telegram_user(
+                    _client(resolve_error=_flood(42)),
+                    phone_norm="+79990000000", name="", tg_user_id=None,
+                )
+            )
+        self.assertEqual(ctx.exception.seconds, 42)
 
     def test_no_phone_no_id_match(self):
         got, why = run(
@@ -157,19 +212,35 @@ class FallbackTests(unittest.TestCase):
 
 
 class BulkAndCacheTests(unittest.TestCase):
-    def test_bulk_maps_found_none_and_limited(self):
-        imported = [SimpleNamespace(client_id=1, user_id=111)]
-        client = AsyncMock(
-            side_effect=lambda _r: SimpleNamespace(imported=imported, retry_contacts=[3])
-        )
-        found, limited = run(
+    def test_bulk_maps_found_absent_unknown_and_stops_on_flood(self):
+        answers = {
+            "79010000001": SimpleNamespace(peer=SimpleNamespace(user_id=111), users=[SimpleNamespace(id=111)]),
+            "79010000002": _RpcError("PHONE_NOT_OCCUPIED"),
+            "79010000003": _RpcError("WEIRD"),
+            "79010000004": _flood(60),
+        }
+        seen = []
+
+        async def call(req):
+            phone = req.phone if hasattr(req, "phone") else req[1]
+            seen.append(phone)
+            ans = answers[phone]
+            if isinstance(ans, Exception):
+                raise ans
+            return ans
+
+        batch = run(
             bulk_resolve_phones(
-                client,
-                [("+7901", "А"), ("+7902", "Б"), ("+7903", "В")],
+                AsyncMock(side_effect=call),
+                [(f"+7901000000{i}", "") for i in range(1, 6)],
+                pause_range=(0, 0),
             )
         )
-        self.assertEqual(found, {"+7901": 111, "+7902": None})
-        self.assertEqual(limited, {"+7903"})
+        self.assertEqual(batch.found, {"+79010000001": 111, "+79010000002": None})
+        self.assertEqual(batch.unknown, {"+79010000003", "+79010000004", "+79010000005"})
+        self.assertEqual(batch.flood_wait, 60)
+        self.assertEqual(batch.queried, 3)
+        self.assertNotIn("79010000005", seen)  # после FloodWait больше не спрашиваем
 
     def test_known_absent_respects_ttl_and_id(self):
         from datetime import datetime, timedelta
@@ -219,11 +290,12 @@ class BulkAndCacheTests(unittest.TestCase):
         ]
         sender = SimpleNamespace(
             resolve_phones=AsyncMock(
-                return_value=({"+79010000001": 42, "+79020000002": None}, set())
+                return_value=PhoneLookupBatch(found={"+79010000001": 42, "+79020000002": None})
             )
         )
-        bind, absent = AsyncMock(), AsyncMock()
-        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value={"id": 1})), \
+        bind, absent, bump = AsyncMock(), AsyncMock(), AsyncMock()
+        with patch.object(dispatcher, "pick_lookup_account", AsyncMock(return_value={"id": 1, "lookups_left": 50})), \
+             patch.object(dispatcher, "bump_account_lookups", bump), \
              patch.object(dispatcher, "_get_tg_sender", AsyncMock(return_value=sender)), \
              patch.object(dispatcher, "set_customer_tg_by_phone", bind), \
              patch.object(dispatcher, "set_customer_tg_absent_by_phone", absent):
@@ -234,6 +306,24 @@ class BulkAndCacheTests(unittest.TestCase):
         absent.assert_awaited_once_with("+79020000002")
         self.assertEqual(rows[0]["tg_user_id"], 42)
         self.assertEqual(rows[1]["tg_status"], "none")
+        bump.assert_awaited_once_with(1, 2)
+
+    def test_prefetch_respects_budget_and_skips_when_exhausted(self):
+        rows = [
+            {"customer_phone": f"+7901000000{i}", "customer_name": "", "channel": "tg"}
+            for i in range(1, 4)
+        ]
+        sender = SimpleNamespace(resolve_phones=AsyncMock(return_value=PhoneLookupBatch()))
+        with patch.object(dispatcher, "pick_lookup_account", AsyncMock(return_value={"id": 1, "lookups_left": 2})), \
+             patch.object(dispatcher, "_get_tg_sender", AsyncMock(return_value=sender)), \
+             patch.object(dispatcher, "bump_account_lookups", AsyncMock()):
+            run(dispatcher.prefetch_telegram_ids(rows))
+        self.assertEqual(len(sender.resolve_phones.await_args.args[0]), 2)
+        sender.resolve_phones.reset_mock()
+        with patch.object(dispatcher, "pick_lookup_account", AsyncMock(return_value=None)), \
+             patch.object(dispatcher, "_get_tg_sender", AsyncMock(return_value=sender)):
+            run(dispatcher.prefetch_telegram_ids(rows))
+        sender.resolve_phones.assert_not_awaited()
 
 
 if __name__ == "__main__":

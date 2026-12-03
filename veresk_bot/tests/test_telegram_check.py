@@ -78,33 +78,91 @@ class DbTests(unittest.TestCase):
         self.assertEqual(got["Борис"], (55, "found"))
 
 
+def _batch(found=None, unknown=(), flood=None):
+    from senders.telegram_userbot import PhoneLookupBatch
+
+    return PhoneLookupBatch(found=dict(found or {}), unknown=set(unknown), flood_wait=flood)
+
+
+async def _seed_account(**cols):
+    with m._connect() as db:
+        db.execute("DELETE FROM send_accounts")
+        db.execute(
+            "INSERT INTO send_accounts (id, kind, session_file, status, created_at) "
+            "VALUES (1, 'tg_userbot', 's', 'ready', 'x')"
+        )
+        for key, val in cols.items():
+            db.execute(f"UPDATE send_accounts SET {key} = ? WHERE id = 1", (val,))
+        db.commit()
+
+
 class JobTests(unittest.TestCase):
     def setUp(self):
         run(_seed())
+        run(_seed_account())
 
-    def _run(self, resolve, account=({"id": 1})):
-        sender = SimpleNamespace(resolve_phones=AsyncMock(side_effect=resolve))
-        with patch.object(tc, "pick_ready_account", AsyncMock(return_value=account)), \
-             patch("senders.dispatcher._get_tg_sender", AsyncMock(return_value=sender if account else None)):
-            return run(tc.run_check("unchecked", pause=0)), sender
+    def _run(self, resolve, *, sender_ok=True):
+        sender = SimpleNamespace(resolve_phones=AsyncMock(side_effect=lambda items, **kw: resolve(items)))
+        with patch("senders.dispatcher._get_tg_sender", AsyncMock(return_value=sender if sender_ok else None)):
+            return run(tc.run_check("unchecked", pause_range=(0, 0))), sender
 
-    def test_done_marks_results(self):
-        job, _ = self._run(lambda items: ({"+79010000001": 321}, set()))
+    def _account(self):
+        with m._connect() as db:
+            return dict(db.execute("SELECT * FROM send_accounts WHERE id = 1").fetchone())
+
+    def test_done_marks_results_and_counts_lookups(self):
+        job, _ = self._run(lambda items: _batch({"+79010000001": 321}))
         self.assertEqual((job["state"], job["found"], job["absent"], job["done"]), ("done", 1, 0, 1))
         self.assertEqual(run(m.tg_check_counts())["found"], 2)
+        self.assertEqual(self._account()["lookups_today"], 1)
 
-    def test_limit_stops_and_keeps_unknown(self):
-        job, _ = self._run(lambda items: ({}, set()))
-        self.assertEqual(job["state"], "error")  # Telegram не ответил вовсе
-        job, _ = self._run(lambda items: ({}, {"+79010000001"}))
+    def test_no_answer_is_error_and_keeps_unknown(self):
+        job, _ = self._run(lambda items: _batch(unknown={"+79010000001"}))
+        self.assertEqual(job["state"], "error")
+        self.assertEqual(run(m.tg_check_counts())["unknown"], 1)
+
+    def test_flood_wait_saves_results_and_blocks_until_tomorrow(self):
+        job, _ = self._run(lambda items: _batch({"+79010000001": None}, {"+79019999999"}, flood=30))
         self.assertEqual(job["state"], "limited")
-        self.assertEqual(run(m.tg_check_counts())["unknown"], 1)  # лимит не помечает «нет в Telegram»
-        job, _ = self._run(lambda items: ({"+79010000001": None}, {"+79019999999"}))
-        self.assertEqual(job["state"], "limited")
+        self.assertIn("паузу", job["message"])
         self.assertEqual(run(m.tg_check_counts())["none"], 2)
+        acc = self._account()
+        tomorrow = (m.datetime.now().date() + m.timedelta(days=1)).isoformat()
+        self.assertGreaterEqual(acc["lookup_blocked_until"], tomorrow)
+        self.assertIsNone(run(m.pick_lookup_account("tg_userbot")))
+        # повторный запуск не трогает Telegram
+        job, sender = self._run(lambda items: _batch({"+79010000001": 1}))
+        self.assertEqual(job["state"], "limited")
+        sender.resolve_phones.assert_not_awaited()
+
+    def test_daily_budget_limits_run(self):
+        today = m.datetime.now().date().isoformat()
+        run(_seed_account(lookups_today=m.TG_LOOKUP_DAILY_LIMIT, lookups_day=today))
+        job, sender = self._run(lambda items: _batch({"+79010000001": 1}))
+        self.assertEqual(job["state"], "limited")
+        self.assertIn("лимит", job["message"])
+        sender.resolve_phones.assert_not_awaited()
+        # вчерашний счётчик не мешает
+        run(_seed_account(lookups_today=m.TG_LOOKUP_DAILY_LIMIT, lookups_day="2000-01-01"))
+        left = run(m.pick_lookup_account("tg_userbot"))["lookups_left"]
+        self.assertEqual(left, m.TG_LOOKUP_DAILY_LIMIT)
+
+    def test_budget_caps_number_of_customers(self):
+        today = m.datetime.now().date().isoformat()
+        with m._connect() as db:
+            db.execute("UPDATE customers SET tg_status = NULL, tg_user_id = NULL WHERE phone != ''")
+            db.commit()
+        run(_seed_account(lookups_today=m.TG_LOOKUP_DAILY_LIMIT - 1, lookups_day=today))
+        seen = []
+        job, _ = self._run(lambda items: (seen.extend(items), _batch({p: None for p, _ in items}))[1])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(job["state"], "limited")
 
     def test_no_account(self):
-        job, _ = self._run(lambda items: ({}, set()), account=None)
+        with m._connect() as db:
+            db.execute("DELETE FROM send_accounts")
+            db.commit()
+        job, _ = self._run(lambda items: _batch())
         self.assertEqual(job["state"], "error")
         self.assertIn("аккаунт", job["message"])
 

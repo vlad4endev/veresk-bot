@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from config import DATABASE_PATH
+from config import DATABASE_PATH, TG_LOOKUP_DAILY_LIMIT
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +302,9 @@ async def init_mailing_db() -> None:
                 ("last_ok_at", "TEXT"),
                 ("last_error", "TEXT"),
                 ("fail_streak", "INTEGER DEFAULT 0"),
+                ("lookups_today", "INTEGER DEFAULT 0"),
+                ("lookups_day", "TEXT"),
+                ("lookup_blocked_until", "TEXT"),
             ):
                 _ensure_column(db, "send_accounts", col, typedef)
             for col, typedef in (
@@ -2340,6 +2343,129 @@ async def bump_account_sent(account_id: int) -> None:
             db.commit()
 
     await _run_db(_bump)
+
+
+def _lookups_used(acc: dict[str, Any], today: str) -> int:
+    return int(acc.get("lookups_today") or 0) if acc.get("lookups_day") == today else 0
+
+
+def _next_midnight(now: datetime) -> datetime:
+    return datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
+
+
+async def pick_lookup_account(
+    kind: str = "tg_userbot", *, daily_limit: int | None = None
+) -> dict[str, Any] | None:
+    """Аккаунт, которому ещё можно проверять номера сегодня.
+
+    Добавляет в результат lookups_left. None — у всех аккаунтов лимит исчерпан
+    или поиск заблокирован после FloodWait.
+    """
+    limit = TG_LOOKUP_DAILY_LIMIT if daily_limit is None else daily_limit
+    now = datetime.now()
+    today = now.date().isoformat()
+    stamp = now.isoformat(timespec="seconds")
+
+    def _pick() -> dict[str, Any] | None:
+        with _connect() as db:
+            rows = db.execute(
+                "SELECT * FROM send_accounts WHERE kind = ? AND status IN ('ready', 'warmup') ORDER BY id",
+                (kind,),
+            ).fetchall()
+        best: dict[str, Any] | None = None
+        for row in rows:
+            acc = dict(row)
+            blocked = acc.get("lookup_blocked_until")
+            if blocked and str(blocked) > stamp:
+                continue
+            left = limit - _lookups_used(acc, today)
+            if left > 0 and (best is None or left > best["lookups_left"]):
+                acc["lookups_left"] = left
+                best = acc
+        return best
+
+    return await _run_db(_pick)
+
+
+async def lookup_budget_status(
+    kind: str = "tg_userbot", *, daily_limit: int | None = None
+) -> dict[str, Any]:
+    """Сводка для админки: сколько проверок осталось и до какого времени пауза."""
+    limit = TG_LOOKUP_DAILY_LIMIT if daily_limit is None else daily_limit
+    now = datetime.now()
+    today = now.date().isoformat()
+    stamp = now.isoformat(timespec="seconds")
+
+    def _status() -> dict[str, Any]:
+        with _connect() as db:
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM send_accounts WHERE kind = ? AND status IN ('ready', 'warmup')",
+                    (kind,),
+                ).fetchall()
+            ]
+        left = 0
+        blocked: list[str] = []
+        for acc in rows:
+            until = acc.get("lookup_blocked_until")
+            if until and str(until) > stamp:
+                blocked.append(str(until))
+                continue
+            left += max(0, limit - _lookups_used(acc, today))
+        return {
+            "accounts": len(rows),
+            "daily_limit": limit,
+            "left_today": left,
+            "blocked_until": min(blocked) if blocked and not left else None,
+        }
+
+    return await _run_db(_status)
+
+
+async def bump_account_lookups(account_id: int, count: int) -> None:
+    if count <= 0:
+        return
+    today = datetime.now().date().isoformat()
+
+    def _bump() -> None:
+        with _connect() as db:
+            row = db.execute(
+                "SELECT lookups_today, lookups_day FROM send_accounts WHERE id = ?",
+                (account_id,),
+            ).fetchone()
+            if not row:
+                return
+            used = _lookups_used(dict(row), today)
+            db.execute(
+                "UPDATE send_accounts SET lookups_today = ?, lookups_day = ? WHERE id = ?",
+                (used + count, today, account_id),
+            )
+            db.commit()
+
+    await _run_db(_bump)
+
+
+async def block_account_lookups(account_id: int, seconds: int) -> str:
+    """После FloodWait не искать номера с аккаунта до конца ожидания, но не раньше полуночи.
+
+    Повторный запрос во время FloodWait удлиняет бан, поэтому берём с запасом:
+    до следующего дня. Возвращает время окончания паузы.
+    """
+    now = datetime.now()
+    until = max(now + timedelta(seconds=max(0, seconds)), _next_midnight(now))
+    stamp = until.isoformat(timespec="seconds")
+
+    def _block() -> None:
+        with _connect() as db:
+            db.execute(
+                "UPDATE send_accounts SET lookup_blocked_until = ? WHERE id = ?",
+                (stamp, account_id),
+            )
+            db.commit()
+
+    await _run_db(_block)
+    return stamp
 
 
 async def find_send_account_by_kind_phone(

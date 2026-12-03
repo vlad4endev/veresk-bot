@@ -72,6 +72,9 @@ if not ADMIN_PASSWORD and ADMIN_TOKEN:
 POSIFLORA_SYNC_INTERVAL = int(os.getenv("POSIFLORA_SYNC_INTERVAL", "3600"))
 MAILING_SEND_INTERVAL = float(os.getenv("MAILING_SEND_INTERVAL", "3.0"))
 MAILING_BATCH_SIZE = int(os.getenv("MAILING_BATCH_SIZE", "10"))
+# Сколько номеров один Telegram-аккаунт может проверить за сутки (поиск по номеру).
+# Это фоновые проверки и предпроверка перед рассылкой; отправка сообщений не ограничена.
+TG_LOOKUP_DAILY_LIMIT = max(0, int(os.getenv("TG_LOOKUP_DAILY_LIMIT", "50") or "50"))
 # Текст подстановки для плейсхолдера {скидка} в рассылках (напр. «15%», «−20%»)
 MAILING_DISCOUNT_TEXT = os.getenv("MAILING_DISCOUNT_TEXT", "15%").strip() or "15%"
 

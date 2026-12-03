@@ -34,6 +34,7 @@ from ai_compose import (
 )
 from config import ADMIN_PASSWORD, ADMIN_USERNAME, BOT_TOKEN, MAILING_SEND_INTERVAL
 from mailing_db import (
+    lookup_budget_status,
     add_campaign_recipients,
     all_permissions_map,
     count_customers,
@@ -1022,6 +1023,7 @@ async def handle_telegram_check_list(request: web.Request) -> web.Response:
             "total": total,
             "job": telegram_check.get_job(),
             "max_per_run": telegram_check.MAX_PER_RUN,
+            "lookup_budget": await lookup_budget_status("tg_userbot"),
         }
     )
 

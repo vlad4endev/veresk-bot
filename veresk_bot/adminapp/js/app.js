@@ -1512,14 +1512,40 @@
     );
   }
 
-  function renderTgcJob(job, counts) {
+  function phonesWord(n) {
+    const m10 = n % 10;
+    const m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return "номер";
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "номера";
+    return "номеров";
+  }
+
+  function renderTgcBudget(budget, jobExplains) {
+    const el = $("#tgcBudget");
+    if (!el) return;
+    // Итог проверки уже объясняет лимит — не повторяем то же самое строкой выше.
+    el.hidden = !budget || !budget.accounts || jobExplains;
+    if (el.hidden) return;
+    if (budget.blocked_until) {
+      el.textContent = `Telegram попросил паузу в поиске по номеру — проверка снова будет доступна ${tgcDate(budget.blocked_until)}.`;
+    } else if (budget.left_today > 0) {
+      el.textContent = `Сегодня можно проверить ещё ${fmtNum(budget.left_today)} ${phonesWord(budget.left_today)} (лимит ${fmtNum(budget.daily_limit)} на аккаунт в сутки).`;
+    } else {
+      el.textContent = `Дневной лимит проверок исчерпан (${fmtNum(budget.daily_limit)} на аккаунт). Продолжить можно завтра.`;
+    }
+  }
+
+  function renderTgcJob(job, counts, budget) {
     const wrap = $("#tgcJob");
     const running = job?.state === "running";
+    // Без аккаунта кнопку не блокируем: запуск сам объяснит, что подключить.
+    const canRun = !budget?.accounts || (!budget.blocked_until && budget.left_today > 0);
+    renderTgcBudget(budget, job?.state === "limited");
     const done = ["done", "limited", "error"].includes(job?.state);
     const btns = [$("#tgcRunUnchecked"), $("#tgcRunAbsent")];
     btns.forEach((b) => b && (b.disabled = running));
-    if ($("#tgcRunUnchecked")) $("#tgcRunUnchecked").disabled = running || !(counts?.unknown > 0);
-    if ($("#tgcRunAbsent")) $("#tgcRunAbsent").disabled = running || !(counts?.none > 0);
+    if ($("#tgcRunUnchecked")) $("#tgcRunUnchecked").disabled = running || !canRun || !(counts?.unknown > 0);
+    if ($("#tgcRunAbsent")) $("#tgcRunAbsent").disabled = running || !canRun || !(counts?.none > 0);
     if (!wrap) return;
     wrap.hidden = !(running || done);
     wrap.classList.toggle("is-error", job?.state === "error");
@@ -1532,7 +1558,7 @@
     $("#tgcJobText").textContent = running
       ? `Идёт проверка: ${stats}`
       : job.message
-        ? `${job.message}. ${stats}`
+        ? `${job.message}. Итог: ${stats}`
         : `Проверка завершена: ${stats}`;
   }
 
@@ -1546,7 +1572,7 @@
       if (tgcSearch) params.search = tgcSearch;
       const data = await AdminAPI.tgCheck(params);
       renderTgcCards(data.counts);
-      renderTgcJob(data.job, data.counts);
+      renderTgcJob(data.job, data.counts, data.lookup_budget);
       if (!data.items.length) {
         const msg = tgcSearch || tgcFilter !== "all" ? "Никого не нашли" : "Клиентов пока нет — синхронизируйте базу";
         box.innerHTML = `<tr><td colspan="3"><div class="empty-state"><div class="t">${msg}</div></div></td></tr>`;

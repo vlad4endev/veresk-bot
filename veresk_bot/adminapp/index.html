@@ -327,7 +327,8 @@
       </div>
 
       <div class="clients-pane" id="clientsPaneTg" data-clients-pane="tgcheck" hidden>
-        <p class="hint tgc-intro">Узнайте заранее, у кого из клиентов есть Telegram. Тем, кого там нет, рассылка сразу уйдёт в MAX, а лимиты Telegram не будут тратиться впустую.</p>
+        <p class="hint tgc-intro">Узнайте заранее, у кого из клиентов есть Telegram. Тем, кого там нет, рассылка сразу уйдёт в MAX, а лимиты Telegram не будут тратиться впустую. Номера проверяются по одному, с паузами и не больше дневного лимита на аккаунт — так Telegram не ограничит аккаунт.</p>
+        <p class="hint tgc-budget" id="tgcBudget" hidden></p>
         <div class="tgc-cards" id="tgcCards" role="group" aria-label="Фильтр по статусу"></div>
         <div class="tgc-job" id="tgcJob" role="status" aria-live="polite" hidden>
           <div class="tgc-job-top"><span id="tgcJobText"></span></div>
@@ -2226,6 +2227,6 @@
 <script src="js/api.js?v=47"></script>
 <script src="js/login-ui.js?v=1"></script>
 <script src="js/wheel-widget.js?v=13"></script>
-<script src="js/app.js?v=103"></script>
+<script src="js/app.js?v=104"></script>
 </body>
 </html>
