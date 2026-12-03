@@ -565,12 +565,13 @@ async def _resolve_auto_greeting_text(
 async def _auto_greeting_channel(ev: dict[str, Any]) -> str | None:
     """Выбрать канал для автопоздравления по реальным идентификаторам клиента.
 
-    Клиенты со статусом «нет в Telegram» в автопоздравления не попадают
-    (статус сбрасывается повторной проверкой на экране «Проверка Telegram»).
+    «Нет в Telegram» исключает только канал Telegram: клиент без Telegram
+    получает поздравление в MAX, если оно доступно, иначе пропускается.
     """
-    if tg_marked_absent(ev):
-        return None
-    has_tg = bool(ev.get("tg_user_id") or ev.get("customer_phone"))
+    has_tg = bool(
+        ev.get("tg_user_id")
+        or (ev.get("customer_phone") and not tg_marked_absent(ev))
+    )
     resolved_max = await asyncio.to_thread(
         resolve_max_user_id_sync,
         max_user_id=ev.get("max_user_id"),

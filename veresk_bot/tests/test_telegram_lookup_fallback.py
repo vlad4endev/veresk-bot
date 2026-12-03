@@ -182,20 +182,19 @@ class BulkAndCacheTests(unittest.TestCase):
             dispatcher.tg_known_absent({"tg_status": "none", "tg_checked_at": fresh, "tg_user_id": 5})
         )
 
-    def test_auto_greeting_skips_customers_absent_in_telegram(self):
+    def test_auto_greeting_absent_in_telegram_goes_to_max_only(self):
         from datetime import datetime, timedelta
 
         old = (datetime.now() - timedelta(days=60)).isoformat(timespec="seconds")
-        absent = {
-            "tg_status": "none",
-            "tg_checked_at": old,
-            "customer_phone": "+79010000001",
-            "max_user_id": 7,
-        }
-        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value={"id": 1})):
+        absent = {"tg_status": "none", "tg_checked_at": old, "customer_phone": "+79010000001"}
+        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value=None)), \
+             patch.object(dispatcher, "resolve_max_user_id_sync", return_value=None):
             self.assertIsNone(run(dispatcher._auto_greeting_channel(absent)))
+        with patch.object(dispatcher, "pick_ready_account", AsyncMock(return_value=None)), \
+             patch.object(dispatcher, "resolve_max_user_id_sync", return_value=7):
+            self.assertEqual(run(dispatcher._auto_greeting_channel(absent)), "max")
             found = {**absent, "tg_user_id": 5}
-            self.assertEqual(run(dispatcher._auto_greeting_channel(found)), "tg")
+            self.assertEqual(run(dispatcher._auto_greeting_channel(found)), "max" if dispatcher.prefer_auto_channel_when_both() == "max" else "tg")
 
     def test_prefetch_binds_found_and_marks_absent(self):
         rows = [
